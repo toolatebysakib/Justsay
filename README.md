@@ -1,0 +1,80 @@
+# Justsay `by Sakib`
+
+Real-time multilingual voice dictation for Windows & desktop — inspired by Wispr Flow, powered by **Gemini Live** (`Gemini Transcribe Live`) with your own Google AI Studio API keys. No subscription required.
+
+## Highlights
+
+- **Real-Time Dictation (No Offline Bloat):** Uses Gemini Live streaming directly for fast, accurate **Smart** formatting or **Verbatim** transcription.
+- **Global Hotkeys:**
+  - **Push-to-Talk:** Hold `Right Alt`, speak, release to paste into the active text box (or copy to clipboard).
+  - **Hands-Free Toggle:** Press `Right Ctrl + Right Alt` to start, press again to stop.
+- **Minimal Floating HUD Pill (No Outer Glow):**
+  - Clean, compact **Liquid Glass** pill docked at the top center of your screen with **zero outer glow** — looks crisp on both pure white and dark screens.
+  - Strictly click-only on the pill surface (never blocks surrounding screen clicks or hovers away).
+  - Click the pill directly to toggle hands-free dictation, with 12 switchable minimal styles.
+- **5-Slot API Key Pool:** Add 1 to 5 Google AI Studio keys with automatic health checks and seamless fallback rotation. Keys stay locally on your device.
+- **Audio Vault with Real App Icons:** Saves your recordings locally so you can replay, copy, or re-transcribe anytime if a connection drops — showing the actual Windows app icon where text was pasted.
+- **Dictionary & Auto-Learn Vocabulary:** Collapsible Custom Vocabulary & Snippets manager, plus optional automatic English-word learning for multilingual (e.g., Bangla-English) dictation.
+- **Crisp Sound Cues:** Subtle bubbly start/end UI cues (`Pack A — Minimal Bubbly`, sourced via Epidemic Sound and embedded as standard 48kHz 16-bit PCM WAVs).
+- **Optional Developer Mode:** Experimental **Live Text-Box Typing** mode in Settings.
+- **Always in System Tray:** Lightweight background app with Launch at Startup support.
+
+## Quick Start
+
+### Using the Windows Release
+1. Download `Justsay_2.4.0_x64-setup.exe` (or the portable `.exe`) from the releases page.
+2. Open **Justsay**, go to **API Keys**, and paste your Google AI Studio API key(s).
+3. Hold `Right Alt` and speak — or press `Right Ctrl + Right Alt` for hands-free mode.
+
+> **Note:** Upgrading from earlier Kotha builds automatically preserves your saved API keys, Audio Vault, and Custom Vocabulary.
+
+### Building from Source
+
+```bash
+# Prerequisites: Rust stable, Node.js 20+, pnpm
+pnpm --dir apps/desktop install
+pnpm --dir apps/desktop run typecheck
+pnpm --dir apps/desktop run build
+
+# Run tests
+cargo test --workspace
+
+# Run in development mode
+pnpm --dir apps/desktop tauri dev
+
+# Build production installer (Windows)
+pnpm --dir apps/desktop tauri build --bundles nsis
+```
+
+### Cross-Compiling Windows Installer from Linux
+```bash
+pnpm --dir apps/desktop tauri build --runner cargo-xwin --target x86_64-pc-windows-msvc --bundles nsis
+```
+
+## Architecture
+
+| Path | Description |
+| --- | --- |
+| `crates/core/` | Shared Rust engine: config, key pool, Audio Vault, Gemini Live client, auto-learn vocabulary |
+| `apps/desktop/src/` | React + TypeScript Studio UI & floating Liquid Glass pill overlay |
+| `apps/desktop/src-tauri/` | Tauri 2 host, Win32 global hotkeys, direct text injection, real app icon extractor, embedded SFX |
+| `apps/android/` | Companion Android IME module |
+
+## Contributing
+
+Contributions are welcome! Please read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request. Never commit API keys, `.env` files, or local vault recordings.
+
+## Credits & Developer
+
+**Justsay** is designed and built by **Sakibul Hasan Sakib**.
+
+- **Email:** [realsakibulhasan@gmail.com](mailto:realsakibulhasan@gmail.com)
+- **Website / Other Tools:** [developer.sakibulhasan.bd](https://developer.sakibulhasan.bd)
+- **LinkedIn:** [linkedin.com/in/sakibulhasanbd](https://www.linkedin.com/in/sakibulhasanbd)
+- **GitHub:** [github.com/toolatebysakib/Justsay](https://github.com/toolatebysakib/Justsay)
+
+Start/end sound cues (*Minimal Bubbly*) sourced via **Epidemic Sound**.
+
+## License
+
+Released under the [MIT License](LICENSE). Copyright (c) 2026 Sakibul Hasan Sakib.

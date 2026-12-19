@@ -1,0 +1,811 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  ChevronDown,
+  ChevronUp,
+  Code2,
+  Download,
+  ExternalLink,
+  Globe,
+  Mail,
+  Mic,
+  Radio,
+  RefreshCw,
+  RotateCcw,
+  Upload,
+  Volume2,
+} from 'lucide-react';
+import { HudDesignPicker } from '../../components/HudDesignPicker';
+import {
+  exportPortableConfig,
+  importPortableConfig,
+  listMicrophones,
+  normalizeConfig,
+  setHotkeysSuspended,
+} from '../../lib/tauri';
+import type {
+  AppConfig,
+  AppTheme,
+  LiveTypingMode,
+  MicrophoneDevice,
+  PillPosition,
+  PillSize,
+  VadMode,
+} from '../../lib/types';
+
+interface SettingsTabProps {
+  config: AppConfig;
+  microphones: MicrophoneDevice[];
+  onMicrophonesChange: (mics: MicrophoneDevice[]) => void;
+  onUpdateConfig: (next: AppConfig) => Promise<void>;
+  onToast: (msg: string, kind?: 'info' | 'error') => void;
+}
+
+const MODIFIER_TOKENS = new Set([
+  'Right Ctrl',
+  'Left Ctrl',
+  'Ctrl',
+  'Right Alt',
+  'Left Alt',
+  'Alt',
+  'Right Shift',
+  'Left Shift',
+  'Shift',
+  'Right Super',
+  'Left Super',
+  'Super',
+]);
+
+const TOKEN_ORDER: Record<string, number> = {
+  Ctrl: 1,
+  'Left Ctrl': 2,
+  'Right Ctrl': 3,
+  Alt: 4,
+  'Left Alt': 5,
+  'Right Alt': 6,
+  Shift: 7,
+  'Left Shift': 8,
+  'Right Shift': 9,
+  Super: 10,
+  'Left Super': 11,
+  'Right Super': 12,
+};
+
+function mapEventCodeToToken(e: KeyboardEvent): string | null {
+  switch (e.code) {
+    case 'AltRight':
+      return 'Right Alt';
+    case 'AltLeft':
+      return 'Left Alt';
+    case 'ControlRight':
+      return 'Right Ctrl';
+    case 'ControlLeft':
+      return 'Left Ctrl';
+    case 'ShiftRight':
+      return 'Right Shift';
+    case 'ShiftLeft':
+      return 'Left Shift';
+    case 'MetaRight':
+      return 'Right Super';
+    case 'MetaLeft':
+      return 'Left Super';
+    case 'Space':
+      return 'Space';
+    case 'Tab':
+      return 'Tab';
+    case 'Enter':
+      return 'Enter';
+    case 'Backspace':
+      return 'Backspace';
+    case 'Insert':
+      return 'Insert';
+    case 'Delete':
+      return 'Delete';
+    case 'Home':
+      return 'Home';
+    case 'End':
+      return 'End';
+    case 'PageUp':
+      return 'PageUp';
+    case 'PageDown':
+      return 'PageDown';
+    case 'ArrowUp':
+      return 'Up';
+    case 'ArrowDown':
+      return 'Down';
+    case 'ArrowLeft':
+      return 'Left';
+    case 'ArrowRight':
+      return 'Right';
+    case 'CapsLock':
+      return 'CapsLock';
+    case 'Backquote':
+      return '`';
+    case 'Minus':
+      return '-';
+    case 'Equal':
+      return '=';
+    case 'BracketLeft':
+      return '[';
+    case 'BracketRight':
+      return ']';
+    case 'Backslash':
+      return '\\';
+    case 'Semicolon':
+      return ';';
+    case 'Quote':
+      return "'";
+    case 'Comma':
+      return ',';
+    case 'Period':
+      return '.';
+    case 'Slash':
+      return '/';
+    default: {
+      if (e.code.startsWith('Key') && e.code.length === 4) {
+        return e.code.slice(3).toUpperCase();
+      }
+      if (e.code.startsWith('Digit') && e.code.length === 6) {
+        return e.code.slice(5);
+      }
+      if (/^F([1-9]|1[0-9]|2[0-4])$/.test(e.code)) {
+        return e.code;
+      }
+      return null;
+    }
+  }
+}
+
+function formatChordTokens(tokens: Iterable<string>): string {
+  const unique = Array.from(new Set(tokens));
+  unique.sort((a, b) => {
+    const oa = TOKEN_ORDER[a] ?? 99;
+    const ob = TOKEN_ORDER[b] ?? 99;
+    if (oa !== ob) return oa - ob;
+    return a.localeCompare(b);
+  });
+  return unique.join('+');
+}
+
+export function SettingsTab({
+  config,
+  microphones,
+  onMicrophonesChange,
+  onUpdateConfig,
+  onToast,
+}: SettingsTabProps) {
+  const [recordingTarget, setRecordingTarget] = useState<'ptt' | 'toggle' | null>(null);
+  const [livePreviewTokens, setLivePreviewTokens] = useState<string>('');
+  const [refreshingMics, setRefreshingMics] = useState(false);
+  const [devOpen, setDevOpen] = useState(false);
+
+  const importInputRef = useRef<HTMLInputElement | null>(null);
+  const capturedSetRef = useRef<Set<string>>(new Set());
+  const heldSetRef = useRef<Set<string>>(new Set());
+
+  const stopRecording = useCallback(() => {
+    capturedSetRef.current.clear();
+    heldSetRef.current.clear();
+    setLivePreviewTokens('');
+    setRecordingTarget(null);
+    void setHotkeysSuspended(false);
+  }, []);
+
+  const commitCapturedShortcut = useCallback(
+    async (target: 'ptt' | 'toggle', shortcut: string) => {
+      stopRecording();
+      if (!shortcut) return;
+
+      const otherShortcut =
+        target === 'ptt' ? config.toggleShortcut : config.pushToTalkShortcut;
+      if (shortcut.toLowerCase() === otherShortcut.trim().toLowerCase()) {
+        onToast('Push-to-Talk and Hands-Free hotkeys must be different.', 'error');
+        return;
+      }
+
+      if (target === 'ptt') {
+        await onUpdateConfig({ ...config, pushToTalkShortcut: shortcut });
+      } else {
+        await onUpdateConfig({ ...config, toggleShortcut: shortcut });
+      }
+    },
+    [config, onToast, onUpdateConfig, stopRecording]
+  );
+
+  useEffect(() => {
+    if (!recordingTarget) return;
+
+    void setHotkeysSuspended(true);
+    capturedSetRef.current.clear();
+    heldSetRef.current.clear();
+    setLivePreviewTokens('');
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+
+      if (e.code === 'Escape') {
+        stopRecording();
+        return;
+      }
+
+      const token = mapEventCodeToToken(e);
+      if (!token) return;
+
+      heldSetRef.current.add(token);
+      capturedSetRef.current.add(token);
+
+      const formatted = formatChordTokens(capturedSetRef.current);
+      setLivePreviewTokens(formatted);
+
+      if (!MODIFIER_TOKENS.has(token)) {
+        void commitCapturedShortcut(recordingTarget, formatted);
+      }
+    };
+
+    const onKeyUp = (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+
+      const token = mapEventCodeToToken(e);
+      if (token) {
+        heldSetRef.current.delete(token);
+      }
+
+      if (capturedSetRef.current.size > 0 && heldSetRef.current.size === 0) {
+        const formatted = formatChordTokens(capturedSetRef.current);
+        void commitCapturedShortcut(recordingTarget, formatted);
+      }
+    };
+
+    const onWindowBlur = () => stopRecording();
+
+    window.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('keyup', onKeyUp, true);
+    window.addEventListener('blur', onWindowBlur);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('keyup', onKeyUp, true);
+      window.removeEventListener('blur', onWindowBlur);
+      void setHotkeysSuspended(false);
+    };
+  }, [commitCapturedShortcut, recordingTarget, stopRecording]);
+
+  const handleRefreshMics = async () => {
+    setRefreshingMics(true);
+    try {
+      const next = await listMicrophones();
+      onMicrophonesChange(next);
+    } catch (err) {
+      onToast(
+        `Microphone error: ${err instanceof Error ? err.message : String(err)}`,
+        'error'
+      );
+    } finally {
+      setRefreshingMics(false);
+    }
+  };
+
+  const handleExportPortable = async () => {
+    try {
+      const bundle = await exportPortableConfig();
+      const json = JSON.stringify(bundle, null, 2);
+      const blob = new Blob([json], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `kotha-config-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      onToast(
+        `Export failed: ${err instanceof Error ? err.message : String(err)}`,
+        'error'
+      );
+    }
+  };
+
+  const handleImportPortableFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const updated = await importPortableConfig(text);
+      await onUpdateConfig(normalizeConfig(updated));
+      onToast('Configuration imported', 'info');
+    } catch (err) {
+      onToast(
+        `Invalid config JSON: ${err instanceof Error ? err.message : String(err)}`,
+        'error'
+      );
+    } finally {
+      e.target.value = '';
+    }
+  };
+
+  return (
+    <div className="studio-container">
+      <div className="page-header">
+        <h1 className="page-title">Settings</h1>
+      </div>
+
+      {/* Compact Inline Hotkeys Card */}
+      <section className="card card-compact">
+        <div className="switch-row">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 9 }}>
+            <Mic size={14} color="var(--ink-secondary)" />
+            <span className="switch-label">Push to Talk</span>
+          </div>
+          <div className="hotkey-actions">
+            <button
+              type="button"
+              className={`hotkey-capture-btn ${recordingTarget === 'ptt' ? 'recording' : ''}`}
+              onClick={() =>
+                setRecordingTarget((cur) => (cur === 'ptt' ? null : 'ptt'))
+              }
+              aria-label="Set Push to Talk shortcut"
+            >
+              {recordingTarget === 'ptt'
+                ? livePreviewTokens || 'Press key…'
+                : config.pushToTalkShortcut}
+            </button>
+            {config.pushToTalkShortcut !== 'Right Alt' && (
+              <button
+                type="button"
+                className="btn btn-xs btn-ghost"
+                title="Reset to Right Alt"
+                aria-label="Reset Push to Talk to Right Alt"
+                onClick={() =>
+                  void onUpdateConfig({ ...config, pushToTalkShortcut: 'Right Alt' })
+                }
+              >
+                <RotateCcw size={12} />
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className="switch-row">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 9 }}>
+            <Radio size={14} color="var(--ink-secondary)" />
+            <span className="switch-label">Hands-Free</span>
+          </div>
+          <div className="hotkey-actions">
+            <button
+              type="button"
+              className={`hotkey-capture-btn ${recordingTarget === 'toggle' ? 'recording' : ''}`}
+              onClick={() =>
+                setRecordingTarget((cur) => (cur === 'toggle' ? null : 'toggle'))
+              }
+              aria-label="Set Hands-Free shortcut"
+            >
+              {recordingTarget === 'toggle'
+                ? livePreviewTokens || 'Press keys…'
+                : config.toggleShortcut}
+            </button>
+            {config.toggleShortcut !== 'Right Ctrl+Right Alt' && (
+              <button
+                type="button"
+                className="btn btn-xs btn-ghost"
+                title="Reset to Right Ctrl+Right Alt"
+                aria-label="Reset Hands-Free to Right Ctrl+Right Alt"
+                onClick={() =>
+                  void onUpdateConfig({
+                    ...config,
+                    toggleShortcut: 'Right Ctrl+Right Alt',
+                  })
+                }
+              >
+                <RotateCcw size={12} />
+              </button>
+            )}
+          </div>
+        </div>
+      </section>
+
+      {/* Dictation Formatting & Microphone */}
+      <section className="card card-compact">
+        <div className="setting-grid">
+          <div className="field">
+            <span className="field-label">Formatting</span>
+            <div>
+              <div className="segmented" role="group" aria-label="Formatting mode">
+                <button
+                  type="button"
+                  className={`segmented-btn ${config.transcriptionMode === 'SMART' ? 'active' : ''}`}
+                  onClick={() =>
+                    void onUpdateConfig({ ...config, transcriptionMode: 'SMART' })
+                  }
+                >
+                  Smart Format
+                </button>
+                <button
+                  type="button"
+                  className={`segmented-btn ${config.transcriptionMode === 'VERBATIM' ? 'active' : ''}`}
+                  onClick={() =>
+                    void onUpdateConfig({ ...config, transcriptionMode: 'VERBATIM' })
+                  }
+                >
+                  Verbatim
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div className="field">
+            <span className="field-label">Microphone</span>
+            <div style={{ display: 'flex', gap: 8 }}>
+              <select
+                className="select"
+                value={config.microphoneDevice ?? ''}
+                aria-label="Microphone device"
+                onChange={(e) =>
+                  void onUpdateConfig({
+                    ...config,
+                    microphoneDevice: e.target.value || null,
+                  })
+                }
+              >
+                <option value="">System Default</option>
+                {microphones
+                  .filter((m) => m.id !== 'default')
+                  .map((mic) => (
+                    <option key={mic.id} value={mic.id}>
+                      {mic.name}
+                    </option>
+                  ))}
+              </select>
+              <button
+                type="button"
+                className="btn btn-icon"
+                onClick={() => void handleRefreshMics()}
+                disabled={refreshingMics}
+                aria-label="Refresh microphones"
+              >
+                <RefreshCw size={13} className={refreshingMics ? 'spin' : ''} />
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* Floating HUD: 12 Liquid Glass Presets + Size + Placement */}
+      <section className="card">
+        <div className="card-header" style={{ marginBottom: 12 }}>
+          <h2 className="card-title">Floating HUD</h2>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            <div className="segmented" role="group" aria-label="Pill size">
+              {(
+                [
+                  { value: 'micro', label: 'Micro' },
+                  { value: 'compact', label: 'Compact' },
+                  { value: 'standard', label: 'Standard' },
+                ] as { value: PillSize; label: string }[]
+              ).map((sz) => (
+                <button
+                  key={sz.value}
+                  type="button"
+                  className={`segmented-btn ${config.pillSize === sz.value ? 'active' : ''}`}
+                  onClick={() => void onUpdateConfig({ ...config, pillSize: sz.value })}
+                >
+                  {sz.label}
+                </button>
+              ))}
+            </div>
+
+            <div className="segmented" role="group" aria-label="Pill position">
+              {(
+                [
+                  { value: 'top_center', label: 'Top' },
+                  { value: 'bottom_center', label: 'Bottom' },
+                  { value: 'bottom_right', label: 'Corner' },
+                ] as { value: PillPosition; label: string }[]
+              ).map((pos) => (
+                <button
+                  key={pos.value}
+                  type="button"
+                  className={`segmented-btn ${config.pillPosition === pos.value ? 'active' : ''}`}
+                  onClick={() => void onUpdateConfig({ ...config, pillPosition: pos.value })}
+                >
+                  {pos.label}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+
+        <HudDesignPicker
+          value={config.hudStyle}
+          onSelect={(hudStyle) => void onUpdateConfig({ ...config, hudStyle })}
+        />
+
+        <div className="switch-row" style={{ marginTop: 12 }}>
+          <div className="switch-label">Keep idle pill docked</div>
+          <button
+            type="button"
+            className={`switch ${config.keepIdlePillDocked ? 'on' : ''}`}
+            role="switch"
+            aria-checked={config.keepIdlePillDocked}
+            aria-label="Keep idle pill docked"
+            onClick={() =>
+              void onUpdateConfig({
+                ...config,
+                keepIdlePillDocked: !config.keepIdlePillDocked,
+              })
+            }
+          >
+            <span className="switch-thumb" />
+          </button>
+        </div>
+      </section>
+
+      {/* Appearance & System */}
+      <section className="card card-compact">
+        <div className="setting-grid" style={{ marginBottom: 8 }}>
+          <div className="field">
+            <span className="field-label">Theme</span>
+            <div>
+              <div className="segmented" role="group" aria-label="Appearance theme">
+                {(['system', 'light', 'dark'] as AppTheme[]).map((t) => (
+                  <button
+                    key={t}
+                    type="button"
+                    className={`segmented-btn ${config.theme === t ? 'active' : ''}`}
+                    onClick={() => void onUpdateConfig({ ...config, theme: t })}
+                  >
+                    {t[0].toUpperCase() + t.slice(1)}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          <div className="field">
+            <span className="field-label">Vault Retention</span>
+            <select
+              className="select"
+              aria-label="Audio Vault retention"
+              value={config.audioVaultRetentionDays}
+              onChange={(e) =>
+                void onUpdateConfig({
+                  ...config,
+                  audioVaultRetentionDays: Number(e.target.value),
+                })
+              }
+            >
+              <option value={7}>7 days</option>
+              <option value={30}>30 days</option>
+              <option value={90}>90 days</option>
+              <option value={0}>Keep forever</option>
+            </select>
+          </div>
+        </div>
+
+        <div className="switch-row">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <Volume2 size={14} strokeWidth={1.85} color="var(--ink-secondary)" />
+            <span className="switch-label">Dictation sounds</span>
+          </div>
+          <button
+            type="button"
+            className={`switch ${config.soundEffectsEnabled ? 'on' : ''}`}
+            role="switch"
+            aria-checked={config.soundEffectsEnabled}
+            aria-label="Dictation sounds"
+            onClick={() =>
+              void onUpdateConfig({
+                ...config,
+                soundEffectsEnabled: !config.soundEffectsEnabled,
+              })
+            }
+          >
+            <span className="switch-thumb" />
+          </button>
+        </div>
+
+        <div className="switch-row">
+          <div className="switch-label">Launch at startup</div>
+          <button
+            type="button"
+            className={`switch ${config.launchAtStartup ? 'on' : ''}`}
+            role="switch"
+            aria-checked={config.launchAtStartup}
+            aria-label="Launch at startup"
+            onClick={() =>
+              void onUpdateConfig({ ...config, launchAtStartup: !config.launchAtStartup })
+            }
+          >
+            <span className="switch-thumb" />
+          </button>
+        </div>
+
+        <div className="switch-row">
+          <div className="switch-label">Restore clipboard after paste</div>
+          <button
+            type="button"
+            className={`switch ${config.restoreClipboard ? 'on' : ''}`}
+            role="switch"
+            aria-checked={config.restoreClipboard}
+            aria-label="Restore clipboard after paste"
+            onClick={() =>
+              void onUpdateConfig({ ...config, restoreClipboard: !config.restoreClipboard })
+            }
+          >
+            <span className="switch-thumb" />
+          </button>
+        </div>
+
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 10,
+            marginTop: 10,
+            flexWrap: 'wrap',
+          }}
+        >
+          <span style={{ fontSize: 12.5, color: 'var(--ink-secondary)', fontWeight: 500 }}>
+            Backup config
+          </span>
+          <div style={{ display: 'flex', gap: 8 }}>
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => void handleExportPortable()}
+            >
+              <Download size={13} strokeWidth={1.85} />
+              Export
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => importInputRef.current?.click()}
+            >
+              <Upload size={13} strokeWidth={1.85} />
+              Import
+            </button>
+            <input
+              ref={importInputRef}
+              type="file"
+              accept=".json,application/json"
+              style={{ display: 'none' }}
+              onChange={(e) => void handleImportPortableFile(e)}
+            />
+          </div>
+        </div>
+      </section>
+
+      {/* Collapsible Developer Section */}
+      <section className="card card-compact">
+        <button
+          type="button"
+          className="dev-accordion-head"
+          aria-expanded={devOpen}
+          onClick={() => setDevOpen((open) => !open)}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <Code2 size={15} strokeWidth={1.85} color="var(--ink-secondary)" />
+            <span className="card-title" style={{ fontSize: 14 }}>Developer</span>
+          </div>
+          {devOpen ? (
+            <ChevronUp size={15} color="var(--ink-secondary)" />
+          ) : (
+            <ChevronDown size={15} color="var(--ink-secondary)" />
+          )}
+        </button>
+
+        {devOpen && (
+          <div className="dev-accordion-body">
+            <div className="dev-row">
+              <div>
+                <div className="switch-label">Live Text-Box Typing</div>
+                <div className="field-help">Stream words directly into focused box while speaking</div>
+              </div>
+              <div className="segmented" role="group" aria-label="Live Text-Box Typing mode">
+                {(
+                  [
+                    { value: 'off', label: 'Off' },
+                    { value: 'live_smart', label: 'Live + Smart' },
+                    { value: 'live_direct', label: 'Live Direct' },
+                  ] as { value: LiveTypingMode; label: string }[]
+                ).map((item) => (
+                  <button
+                    key={item.value}
+                    type="button"
+                    className={`segmented-btn ${config.liveTypingMode === item.value ? 'active' : ''}`}
+                    onClick={() =>
+                      void onUpdateConfig({ ...config, liveTypingMode: item.value })
+                    }
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="dev-row">
+              <div>
+                <div className="switch-label">Streaming VAD</div>
+                <div className="field-help">Auto finalizes segments on pauses for faster stop</div>
+              </div>
+              <div className="segmented" role="group" aria-label="Streaming VAD mode">
+                {(
+                  [
+                    { value: 'auto', label: 'Auto (Fast)' },
+                    { value: 'manual', label: 'Manual' },
+                  ] as { value: VadMode; label: string }[]
+                ).map((item) => (
+                  <button
+                    key={item.value}
+                    type="button"
+                    className={`segmented-btn ${config.vadMode === item.value ? 'active' : ''}`}
+                    onClick={() => void onUpdateConfig({ ...config, vadMode: item.value })}
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
+      </section>
+
+      {/* About & Developer Details */}
+      <section className="card card-compact about-card">
+        <div className="about-header">
+          <div>
+            <div className="about-app-row">
+              <span className="about-app-name">Justsay</span>
+              <span className="brand-version">v2.4</span>
+            </div>
+            <div className="about-author">
+              by <strong>Sakibul Hasan Sakib</strong>
+            </div>
+          </div>
+          <span className="badge">Open Source · MIT</span>
+        </div>
+
+        <div className="about-links">
+          <a
+            href="mailto:realsakibulhasan@gmail.com"
+            className="about-link"
+          >
+            <Mail size={13} strokeWidth={1.9} />
+            <span>realsakibulhasan@gmail.com</span>
+          </a>
+          <a
+            href="https://developer.sakibulhasan.bd"
+            target="_blank"
+            rel="noreferrer"
+            className="about-link"
+          >
+            <Globe size={13} strokeWidth={1.9} />
+            <span>developer.sakibulhasan.bd</span>
+            <ExternalLink size={11} />
+          </a>
+          <a
+            href="https://www.linkedin.com/in/sakibulhasanbd"
+            target="_blank"
+            rel="noreferrer"
+            className="about-link"
+          >
+            <ExternalLink size={13} strokeWidth={1.9} />
+            <span>linkedin.com/in/sakibulhasanbd</span>
+          </a>
+          <a
+            href="https://github.com/toolatebysakib/Justsay"
+            target="_blank"
+            rel="noreferrer"
+            className="about-link"
+          >
+            <Code2 size={13} strokeWidth={1.9} />
+            <span>github.com/toolatebysakib/Justsay</span>
+            <ExternalLink size={11} />
+          </a>
+        </div>
+      </section>
+    </div>
+  );
+}

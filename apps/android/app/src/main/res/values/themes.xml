@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.Kotha" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="colorPrimary">@color/kotha_vermilion</item>
+        <item name="colorOnPrimary">#FFFFFF</item>
+        <item name="colorPrimaryContainer">@color/kotha_vermilion_container</item>
+        <item name="colorOnPrimaryContainer">@color/kotha_on_vermilion_container</item>
+        <item name="colorSecondary">@color/kotha_blue</item>
+        <item name="android:statusBarColor">@color/kotha_bg_light</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowBackground">@color/kotha_bg_light</item>
+    </style>
+</resources>

@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Kotha Keyboard</string>
+    <string name="ime_name">Kotha Keyboard (Avro &amp; Gemini)</string>
+    <string name="subtype_en_us">English (US)</string>
+    <string name="subtype_bn_bd">Bangla (Avro Phonetic)</string>
+
+    <string name="nav_setup">Setup</string>
+    <string name="nav_keys">API Keys</string>
+    <string name="nav_vault">Vault</string>
+    <string name="nav_settings">Settings</string>
+</resources>

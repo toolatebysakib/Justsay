@@ -1,0 +1,454 @@
+@import './tokens.css';
+
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  background: transparent;
+  overflow: hidden;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.overlay-stage {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+}
+
+.overlay-stage[data-preview='true'] {
+  min-height: 100vh;
+  justify-content: center;
+  gap: 28px;
+  background: #ffffff;
+  padding: 24px;
+}
+
+:root[data-theme='dark'] .overlay-stage[data-preview='true'] {
+  background: #0d1017;
+}
+
+/* Browser Preview Controls */
+.preview-toolbar {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  max-width: 760px;
+}
+
+.preview-group {
+  display: inline-flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 9px;
+  border-radius: var(--radius-lg);
+  background: rgba(255, 255, 255, 0.92);
+  border: 1px solid rgba(15, 23, 42, 0.1);
+  box-shadow: 0 4px 12px rgba(15, 23, 42, 0.06);
+}
+
+:root[data-theme='dark'] .preview-group {
+  background: rgba(20, 24, 34, 0.9);
+  border-color: rgba(255, 255, 255, 0.12);
+}
+
+.preview-sep {
+  width: 1px;
+  height: 14px;
+  background: var(--border-strong);
+  margin: 0 3px;
+}
+
+.preview-chip {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--ink-secondary);
+  font-family: var(--font-sans);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 4px 8px;
+  border-radius: var(--radius-pill);
+  cursor: pointer;
+  transition: all 140ms var(--ease-snappy);
+}
+
+.preview-chip:hover {
+  color: var(--ink-primary);
+  background: rgba(148, 163, 184, 0.16);
+}
+
+.preview-chip.active {
+  background: #141519;
+  color: #ffffff;
+}
+
+:root[data-theme='dark'] .preview-chip.active {
+  background: #f5f4ef;
+  color: #141519;
+}
+
+/* ============================================================================
+ * Justsay Minimal Liquid Glass Floating Pill Capsule
+ * Zero outer glow (clean on pure white screens), single click-to-toggle target
+ * ============================================================================ */
+.hud-pill {
+  position: relative;
+  appearance: none;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  margin: 0;
+  overflow: hidden;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 9999px;
+  cursor: pointer;
+  color: #f8fafc;
+  font-family: var(--font-sans);
+  background: linear-gradient(
+    180deg,
+    rgba(28, 30, 36, 0.92) 0%,
+    rgba(16, 17, 22, 0.95) 100%
+  );
+  backdrop-filter: blur(22px) saturate(160%);
+  -webkit-backdrop-filter: blur(22px) saturate(160%);
+  box-shadow:
+    0 2px 6px rgba(0, 0, 0, 0.14),
+    inset 0 1px 0 rgba(255, 255, 255, 0.22);
+  transition:
+    width 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    height 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    padding 200ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 160ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 180ms ease;
+}
+
+/* Subtle top glass reflection (no external bleed) */
+.hud-pill::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 8%;
+  right: 8%;
+  height: 48%;
+  border-radius: 9999px 9999px 50% 50%;
+  background: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.16) 0%,
+    rgba(255, 255, 255, 0) 100%
+  );
+  pointer-events: none;
+  z-index: 2;
+}
+
+.hud-pill:hover {
+  transform: scale(1.035);
+  border-color: rgba(255, 255, 255, 0.36);
+}
+
+.hud-pill:active {
+  transform: scale(0.95);
+}
+
+/* Size Variants: Micro / Compact / Standard */
+.hud-pill.size-micro.state-idle {
+  width: 52px;
+  height: 11px;
+  padding: 0;
+}
+
+.hud-pill.size-compact.state-idle {
+  width: 62px;
+  height: 13px;
+  padding: 0;
+}
+
+.hud-pill.size-standard.state-idle {
+  width: 74px;
+  height: 15px;
+  padding: 0;
+}
+
+.hud-pill.size-micro.state-listening,
+.hud-pill.size-micro.state-recovering {
+  height: 26px;
+  padding: 0 10px;
+}
+
+.hud-pill.size-compact.state-listening,
+.hud-pill.size-compact.state-recovering {
+  height: 30px;
+  padding: 0 12px;
+}
+
+.hud-pill.size-standard.state-listening,
+.hud-pill.size-standard.state-recovering {
+  height: 34px;
+  padding: 0 14px;
+}
+
+/* Clean Minimal Style Tints — NO colored outer glows */
+.hud-pill.style-liquid_minimal {
+  background: linear-gradient(180deg, rgba(24, 26, 32, 0.92), rgba(14, 15, 20, 0.96));
+}
+
+.hud-pill.style-aura_ribbon {
+  background: linear-gradient(135deg, rgba(44, 22, 26, 0.92), rgba(20, 16, 22, 0.96));
+  border-color: rgba(255, 130, 102, 0.34);
+}
+
+.hud-pill.style-compact_pulse {
+  background: linear-gradient(180deg, rgba(26, 20, 24, 0.94), rgba(14, 14, 18, 0.96));
+  border-color: rgba(251, 113, 133, 0.3);
+}
+
+.hud-pill.style-prism_wave {
+  background: linear-gradient(130deg, rgba(18, 42, 64, 0.92), rgba(46, 22, 74, 0.94));
+  border-color: rgba(192, 132, 252, 0.38);
+}
+
+.hud-pill.style-orbital_dots {
+  background: linear-gradient(145deg, rgba(16, 30, 50, 0.92), rgba(12, 18, 30, 0.96));
+  border-color: rgba(125, 211, 252, 0.36);
+}
+
+.hud-pill.style-mercury_drop {
+  background: linear-gradient(160deg, rgba(52, 58, 68, 0.9), rgba(24, 28, 36, 0.95));
+  border-color: rgba(226, 232, 240, 0.42);
+}
+
+.hud-pill.style-aurora_veil {
+  background: linear-gradient(130deg, rgba(10, 44, 40, 0.92), rgba(18, 30, 56, 0.94));
+  border-color: rgba(52, 211, 153, 0.36);
+}
+
+.hud-pill.style-pulse_ring {
+  background: linear-gradient(145deg, rgba(16, 28, 48, 0.92), rgba(12, 16, 28, 0.96));
+  border-color: rgba(96, 165, 250, 0.34);
+}
+
+.hud-pill.style-zen_line {
+  background: linear-gradient(180deg, rgba(22, 24, 28, 0.88), rgba(14, 15, 20, 0.94));
+  border-color: rgba(255, 255, 255, 0.28);
+}
+
+.hud-pill.style-velvet_bars {
+  background: linear-gradient(135deg, rgba(52, 22, 42, 0.92), rgba(26, 16, 34, 0.96));
+  border-color: rgba(244, 114, 182, 0.34);
+}
+
+.hud-pill.style-ember_spark {
+  background: linear-gradient(135deg, rgba(52, 24, 14, 0.94), rgba(26, 14, 12, 0.96));
+  border-color: rgba(251, 146, 60, 0.38);
+}
+
+.hud-pill.style-crystal_eq {
+  color: #0f172a;
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.94), rgba(235, 240, 246, 0.92));
+  border-color: rgba(15, 23, 42, 0.14);
+  box-shadow:
+    0 2px 6px rgba(15, 23, 42, 0.1),
+    inset 0 1px 0 rgba(255, 255, 255, 0.95);
+}
+
+/* Minimal Breathing Idle Bar */
+.idle-shimmer {
+  position: relative;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 100%;
+}
+
+.idle-glint {
+  width: 20px;
+  height: 2.5px;
+  border-radius: 9999px;
+  background: rgba(255, 255, 255, 0.56);
+  animation: idle-breathe 3s ease-in-out infinite;
+  transition: width 160ms ease, opacity 160ms ease;
+}
+
+.hud-pill.style-aurora_veil .idle-glint {
+  background: linear-gradient(90deg, #34d399, #38bdf8, #a78bfa);
+}
+
+.hud-pill.style-prism_wave .idle-glint {
+  background: linear-gradient(90deg, #38bdf8, #c084fc, #f472b6);
+}
+
+.hud-pill.style-aura_ribbon .idle-glint,
+.hud-pill.style-compact_pulse .idle-glint {
+  background: linear-gradient(90deg, rgba(255, 255, 255, 0.65), #ff5a36, rgba(255, 255, 255, 0.65));
+}
+
+.hud-pill.style-ember_spark .idle-glint {
+  background: linear-gradient(90deg, #f97316, #fde047, #ef4444);
+}
+
+.hud-pill.style-velvet_bars .idle-glint {
+  background: linear-gradient(90deg, #f472b6, #ffffff, #f9a8d4);
+}
+
+.hud-pill.style-crystal_eq .idle-glint {
+  background: rgba(15, 23, 42, 0.35);
+}
+
+.hud-pill.state-idle:hover .idle-glint {
+  width: 28px;
+  opacity: 1;
+}
+
+@keyframes idle-breathe {
+  0%,
+  100% {
+    opacity: 0.55;
+    transform: scaleX(0.92);
+  }
+  50% {
+    opacity: 0.95;
+    transform: scaleX(1.08);
+  }
+}
+
+/* State Geometry */
+.hud-pill.state-connecting,
+.hud-pill.state-processing {
+  height: 26px;
+  padding: 0 15px;
+}
+
+.hud-pill.state-inserted {
+  width: 34px;
+  height: 26px;
+  padding: 0;
+  border-color: rgba(52, 211, 153, 0.55);
+}
+
+.hud-pill.state-copied_fallback {
+  height: 26px;
+  padding: 0 12px;
+  border-color: rgba(52, 211, 153, 0.45);
+}
+
+.hud-pill.state-error {
+  height: 26px;
+  padding: 0 12px;
+  max-width: 240px;
+  border-color: rgba(248, 113, 113, 0.55);
+}
+
+.hud-pill.state-recovering {
+  border-color: rgba(245, 158, 11, 0.6);
+}
+
+.hud-wave-wrap {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.waveform-canvas {
+  display: block;
+}
+
+/* Minimal Processing Orbs */
+.hud-dots {
+  position: relative;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.hud-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 9999px;
+  background: currentColor;
+  opacity: 0.9;
+  animation: liquid-orb 1.05s cubic-bezier(0.45, 0, 0.55, 1) infinite;
+}
+
+.hud-dot:nth-child(2) {
+  animation-delay: 140ms;
+}
+
+.hud-dot:nth-child(3) {
+  animation-delay: 280ms;
+}
+
+@keyframes liquid-orb {
+  0%,
+  100% {
+    opacity: 0.35;
+    transform: translateY(1px) scale(0.76);
+  }
+  50% {
+    opacity: 1;
+    transform: translateY(-2px) scale(1.1);
+  }
+}
+
+/* Crisp SVG Checkmark Draw (no outer glow) */
+.hud-check-only {
+  position: relative;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: #10b981;
+}
+
+.hud-check-svg path {
+  stroke-dasharray: 20;
+  stroke-dashoffset: 20;
+  animation: check-draw 260ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+@keyframes check-draw {
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+.hud-short-badge {
+  position: relative;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  max-width: 210px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.hud-short-badge.copied {
+  color: #34d399;
+}
+
+.hud-short-badge.error {
+  color: #fca5a5;
+}
+
+.hud-short-badge span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}

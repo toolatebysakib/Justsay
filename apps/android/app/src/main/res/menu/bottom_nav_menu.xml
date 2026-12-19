@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<menu xmlns:android="http://schemas.android.com/apk/res/android">
+    <item
+        android:id="@+id/nav_setup"
+        android:icon="@drawable/ic_keyboard"
+        android:title="@string/nav_setup" />
+    <item
+        android:id="@+id/nav_keys"
+        android:icon="@drawable/ic_key"
+        android:title="@string/nav_keys" />
+    <item
+        android:id="@+id/nav_vault"
+        android:icon="@drawable/ic_vault"
+        android:title="@string/nav_vault" />
+    <item
+        android:id="@+id/nav_settings"
+        android:icon="@drawable/ic_settings"
+        android:title="@string/nav_settings" />
+</menu>

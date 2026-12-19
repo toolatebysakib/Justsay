@@ -1,0 +1,2110 @@
+pub mod app_icons;
+pub mod audio_capture;
+pub mod hotkey;
+pub mod injector;
+pub mod sound_fx;
+pub mod window_ctrl;
+
+use audio_capture::{AudioCapture, AudioDeviceInfo, AudioLevelsPayload};
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use chrono::Utc;
+use hotkey::{ActiveTrigger, HotkeyController};
+use injector::{ActiveAppInfo, InsertionStatus};
+use kotha_core::{
+    default_data_dir, sync_english_vocab_with_hydrogen, test_api_key, transcribe_saved_wav,
+    update_vault_entry_transcript, ApiKeyPool, ApiKeyPublicInfo, AppConfig, AudioVault,
+    HydrogenState, HydrogenStatusSnapshot, HydrogenSyncOutcome, KeyTestResult, LiveSession,
+    LiveSessionEvent, LiveSessionOptions, LiveTypingMode, PortableConfigBundle, RotationStrategy,
+    SessionSetupOptions, TranscriptionMode, VadMode, VaultEntry, GEMINI_TRANSCRIBE_LIVE_MODEL_ID,
+};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tauri::image::Image;
+use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager, State, Wry};
+use tauri_plugin_autostart::{MacosLauncher, ManagerExt as AutostartExt};
+use tokio::sync::mpsc;
+
+pub const EVENT_HUD_STATE: &str = "kotha://hud-state";
+pub const EVENT_AUDIO_LEVELS: &str = "kotha://audio-levels";
+pub const EVENT_VAULT_UPDATED: &str = "kotha://vault-updated";
+pub const EVENT_KEYS_UPDATED: &str = "kotha://keys-updated";
+pub const EVENT_CONFIG_UPDATED: &str = "kotha://config-updated";
+pub const EVENT_HYDROGEN_UPDATED: &str = "kotha://hydrogen-updated";
+
+const TRAY_IDLE_PNG: &[u8] = include_bytes!("../icons/tray-idle.png");
+const TRAY_LIVE_PNG: &[u8] = include_bytes!("../icons/tray-live.png");
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HudStatus {
+    Idle,
+    Connecting,
+    Listening,
+    Recovering,
+    Processing,
+    Inserted,
+    CopiedFallback,
+    Error,
+}
+
+impl HudStatus {
+    fn from_input(raw: &str) -> Result<Self, String> {
+        let key = raw.trim().to_ascii_lowercase().replace('-', "_");
+        match key.as_str() {
+            "idle" => Ok(Self::Idle),
+            "connecting" => Ok(Self::Connecting),
+            "listening" => Ok(Self::Listening),
+            "recovering" => Ok(Self::Recovering),
+            "processing" => Ok(Self::Processing),
+            "inserted" => Ok(Self::Inserted),
+            "copied_fallback" | "copiedfallback" => Ok(Self::CopiedFallback),
+            "error" => Ok(Self::Error),
+            _ => Err(format!("Unknown HUD status '{raw}'")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HudStatePayload {
+    pub status: HudStatus,
+    pub mode: TranscriptionMode,
+    pub vad_mode: VadMode,
+    pub interim_text: String,
+    pub final_text: String,
+    pub detected_language: Option<String>,
+    pub target_app: Option<String>,
+    pub api_key_slot: Option<usize>,
+    pub active_slot: Option<usize>,
+    pub from_slot: Option<usize>,
+    pub to_slot: Option<usize>,
+    pub message: Option<String>,
+    pub started_at_ms: Option<u64>,
+    pub elapsed_ms: u64,
+    pub is_test_pad: bool,
+    pub is_voice_edit: bool,
+    pub session_recovered: bool,
+}
+
+impl HudStatePayload {
+    fn idle(cfg: &AppConfig) -> Self {
+        Self {
+            status: HudStatus::Idle,
+            mode: cfg.transcription_mode,
+            vad_mode: cfg.vad_mode,
+            interim_text: String::new(),
+            final_text: String::new(),
+            detected_language: None,
+            target_app: None,
+            api_key_slot: None,
+            active_slot: None,
+            from_slot: None,
+            to_slot: None,
+            message: None,
+            started_at_ms: None,
+            elapsed_ms: 0,
+            is_test_pad: false,
+            is_voice_edit: false,
+            session_recovered: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KeysUpdatedPayload {
+    pub strategy: RotationStrategy,
+    pub slots: Vec<ApiKeyPublicInfo>,
+    pub keys: Vec<ApiKeyPublicInfo>,
+    pub configured_count: usize,
+    pub healthy_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DictationStopResult {
+    pub recording_id: String,
+    pub transcript: String,
+    pub detected_language: Option<String>,
+    pub duration_ms: u64,
+    pub insertion_status: String,
+    pub target_app: Option<String>,
+    pub api_key_slot: usize,
+    pub session_recovered: bool,
+    pub used_replay_fallback: bool,
+    pub latency_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppSnapshot {
+    pub config: AppConfig,
+    pub key_pool: KeysUpdatedPayload,
+    pub keys: Vec<ApiKeyPublicInfo>,
+    pub rotation_strategy: RotationStrategy,
+    pub vault: Vec<VaultEntry>,
+    pub microphones: Vec<AudioDeviceInfo>,
+    pub hud: HudStatePayload,
+    pub hud_state: HudStatePayload,
+    pub hydrogen_status: HydrogenStatusSnapshot,
+    pub tray_active: bool,
+    pub autostart_enabled: bool,
+    pub data_dir: String,
+    pub model_id: String,
+    pub avg_rtt_ms: Option<u64>,
+}
+
+struct ActiveDictation {
+    live_session: Arc<Mutex<Option<LiveSession>>>,
+    audio_capture: Option<AudioCapture>,
+    started_at: Instant,
+    target_app: Option<ActiveAppInfo>,
+    test_pad_mode: bool,
+    mode: TranscriptionMode,
+    vad_mode: VadMode,
+    live_typing_mode: LiveTypingMode,
+    live_typed_text: Arc<Mutex<String>>,
+    event_task: tauri::async_runtime::JoinHandle<()>,
+}
+
+struct TrayHandles {
+    tray: TrayIcon<Wry>,
+    dictate_item: MenuItem<Wry>,
+    mode_smart_item: CheckMenuItem<Wry>,
+    mode_verbatim_item: CheckMenuItem<Wry>,
+    autostart_item: CheckMenuItem<Wry>,
+}
+
+pub struct AppState {
+    data_dir: PathBuf,
+    config_path: PathBuf,
+    keys_path: PathBuf,
+    hydrogen_path: PathBuf,
+    is_first_run: bool,
+    config: Mutex<AppConfig>,
+    key_pool: Arc<Mutex<ApiKeyPool>>,
+    hydrogen_state: Arc<Mutex<HydrogenState>>,
+    hydrogen_sync_lock: tokio::sync::Mutex<()>,
+    vault: Arc<AudioVault>,
+    hud_state: Mutex<HudStatePayload>,
+    hud_generation: AtomicU64,
+    active_dictation: Mutex<Option<ActiveDictation>>,
+    session_op_lock: tokio::sync::Mutex<()>,
+    tray_handles: Mutex<Option<TrayHandles>>,
+}
+
+impl AppState {
+    fn initialize() -> Result<Self, String> {
+        let data_dir = default_data_dir();
+        std::fs::create_dir_all(&data_dir)
+            .map_err(|e| format!("Failed to create data directory {}: {e}", data_dir.display()))?;
+
+        let config_path = data_dir.join("config.json");
+        let keys_path = data_dir.join("keys.json");
+        let hydrogen_path = data_dir.join("hydrogen_vocab.json");
+        let vault_dir = data_dir.join("vault");
+
+        let is_first_run = !config_path.exists();
+        let disk_schema = if config_path.exists() {
+            std::fs::read_to_string(&config_path)
+                .ok()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                .and_then(|v| v.get("schemaVersion").and_then(|n| n.as_u64()))
+                .unwrap_or(0)
+        } else {
+            5
+        };
+        let was_pre_v3 = config_path.exists() && disk_schema < 3;
+        let was_pre_v5 = config_path.exists() && disk_schema < 5;
+
+        let config = AppConfig::load_or_default(&config_path)
+            .map_err(|e| format!("Failed to load config: {e}"))?;
+        if is_first_run || was_pre_v5 {
+            let _ = config.save_to_file(&config_path);
+        }
+
+        let mut key_pool = ApiKeyPool::load_or_default(&keys_path)
+            .map_err(|e| format!("Failed to load API key pool: {e}"))?;
+        if was_pre_v3 && key_pool.strategy != RotationStrategy::Priority {
+            key_pool.strategy = RotationStrategy::Priority;
+            let _ = key_pool.save_to_file(&keys_path);
+        }
+
+        let hydrogen_state = HydrogenState::load_or_default(&hydrogen_path).unwrap_or_default();
+        let vault =
+            AudioVault::new(vault_dir).map_err(|e| format!("Failed to initialize Audio Vault: {e}"))?;
+
+        if config.audio_vault_retention_days > 0 {
+            let _ = vault.prune_older_than_days(config.audio_vault_retention_days);
+        }
+
+        let initial_hud = HudStatePayload::idle(&config);
+
+        Ok(Self {
+            data_dir,
+            config_path,
+            keys_path,
+            hydrogen_path,
+            is_first_run,
+            config: Mutex::new(config),
+            key_pool: Arc::new(Mutex::new(key_pool)),
+            hydrogen_state: Arc::new(Mutex::new(hydrogen_state)),
+            hydrogen_sync_lock: tokio::sync::Mutex::new(()),
+            vault: Arc::new(vault),
+            hud_state: Mutex::new(initial_hud),
+            hud_generation: AtomicU64::new(0),
+            active_dictation: Mutex::new(None),
+            session_op_lock: tokio::sync::Mutex::new(()),
+            tray_handles: Mutex::new(None),
+        })
+    }
+
+    fn current_config(&self) -> AppConfig {
+        self.config
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    fn is_dictating(&self) -> bool {
+        self.active_dictation
+            .lock()
+            .map(|g| g.is_some())
+            .unwrap_or(false)
+    }
+}
+
+fn build_hydrogen_snapshot(state: &AppState) -> HydrogenStatusSnapshot {
+    let cfg = state.current_config();
+    let pool = state.key_pool.lock().unwrap().clone();
+    let mut h_state = state.hydrogen_state.lock().unwrap();
+    h_state.build_snapshot(
+        &pool,
+        cfg.hydrogen_vocab.enabled,
+        cfg.hydrogen_vocab.interval_minutes,
+        cfg.hydrogen_vocab.max_requests_per_key_per_day,
+        cfg.custom_vocabulary.len(),
+        cfg.hydrogen_vocab.max_vocabulary_size,
+        Utc::now(),
+    )
+}
+
+async fn run_hydrogen_sync_cycle(
+    app: &AppHandle,
+    state: &AppState,
+    force: bool,
+) -> Result<HydrogenSyncOutcome, String> {
+    let _sync_guard = state.hydrogen_sync_lock.lock().await;
+    let mut cfg = state.current_config();
+    let now = Utc::now();
+
+    if !force && !cfg.hydrogen_vocab.enabled {
+        return Ok(HydrogenSyncOutcome {
+            added_terms: Vec::new(),
+            used_slot: None,
+            skipped_reason: Some("Hydrogen auto-learn is turned off".into()),
+            vocab_total: cfg.custom_vocabulary.len(),
+        });
+    }
+
+    let (last_run_at, last_synced_at) = {
+        let hs = state.hydrogen_state.lock().unwrap();
+        (hs.last_run_at, hs.last_synced_at)
+    };
+
+    let interval_secs = (cfg.hydrogen_vocab.interval_minutes.max(1) as i64) * 60;
+    if !force {
+        if let Some(prev) = last_run_at {
+            if (now - prev).num_seconds() < interval_secs {
+                return Ok(HydrogenSyncOutcome {
+                    added_terms: Vec::new(),
+                    used_slot: None,
+                    skipped_reason: Some("Waiting for next 12-minute window".into()),
+                    vocab_total: cfg.custom_vocabulary.len(),
+                });
+            }
+        }
+    }
+
+    let entries = state
+        .vault
+        .list_entries()
+        .map_err(|e| format!("Failed to read Audio Vault: {e}"))?;
+
+    let window_cutoff = last_synced_at
+        .or(last_run_at)
+        .unwrap_or_else(|| now - chrono::Duration::minutes(cfg.hydrogen_vocab.interval_minutes as i64));
+
+    let mut fresh_entries: Vec<&VaultEntry> = entries
+        .iter()
+        .filter(|e| !e.transcript.trim().is_empty() && e.created_at > window_cutoff)
+        .collect();
+
+    // If manually triggered ("Sync Now") with nothing newer than window_cutoff, inspect latest entries
+    if force && fresh_entries.is_empty() {
+        fresh_entries = entries
+            .iter()
+            .filter(|e| !e.transcript.trim().is_empty())
+            .take(25)
+            .collect();
+    }
+
+    if fresh_entries.is_empty() {
+        {
+            let mut hs = state.hydrogen_state.lock().unwrap();
+            hs.last_run_at = Some(now);
+            let _ = hs.save_to_file(&state.hydrogen_path);
+        }
+        let snap = build_hydrogen_snapshot(state);
+        let _ = app.emit(EVENT_HYDROGEN_UPDATED, &snap);
+        return Ok(HydrogenSyncOutcome {
+            added_terms: Vec::new(),
+            used_slot: None,
+            skipped_reason: Some("No new speech transcripts to analyze".into()),
+            vocab_total: cfg.custom_vocabulary.len(),
+        });
+    }
+
+    let newest_at = fresh_entries.iter().map(|e| e.created_at).max();
+    let transcripts: Vec<String> = fresh_entries
+        .iter()
+        .map(|e| e.transcript.clone())
+        .collect();
+
+    let pool = state.key_pool.lock().unwrap().clone();
+    let mut hs_clone = state.hydrogen_state.lock().unwrap().clone();
+    let mut vocab_clone = cfg.custom_vocabulary.clone();
+
+    let sync_res = sync_english_vocab_with_hydrogen(
+        &pool,
+        &mut hs_clone,
+        &mut vocab_clone,
+        &transcripts,
+        cfg.hydrogen_vocab.max_requests_per_key_per_day,
+        cfg.hydrogen_vocab.max_vocabulary_size,
+        newest_at,
+    )
+    .await;
+
+    {
+        let mut hs = state.hydrogen_state.lock().unwrap();
+        *hs = hs_clone;
+        let _ = hs.save_to_file(&state.hydrogen_path);
+    }
+
+    let outcome = match sync_res {
+        Ok(o) => o,
+        Err(e) => {
+            let snap = build_hydrogen_snapshot(state);
+            let _ = app.emit(EVENT_HYDROGEN_UPDATED, &snap);
+            return Err(e.to_string());
+        }
+    };
+
+    if !outcome.added_terms.is_empty() {
+        cfg.custom_vocabulary = vocab_clone;
+        cfg.sanitize();
+        if let Err(e) = cfg.save_to_file(&state.config_path) {
+            tracing::warn!("Failed saving Hydrogen-learned vocabulary: {e}");
+        }
+        if let Ok(mut guard) = state.config.lock() {
+            *guard = cfg.clone();
+        }
+        let _ = app.emit(EVENT_CONFIG_UPDATED, &cfg);
+    }
+
+    let snap = build_hydrogen_snapshot(state);
+    let _ = app.emit(EVENT_HYDROGEN_UPDATED, &snap);
+    Ok(outcome)
+}
+
+fn emit_hud_state(app: &AppHandle, state: &AppState, payload: HudStatePayload) {
+    if let Ok(mut guard) = state.hud_state.lock() {
+        *guard = payload.clone();
+    }
+    let _ = app.emit(EVENT_HUD_STATE, payload);
+}
+
+fn build_keys_payload(pool: &mut ApiKeyPool) -> KeysUpdatedPayload {
+    let now = Utc::now();
+    pool.refresh_cooldowns(now);
+    let slots = pool.public_summaries(now);
+    let configured_count = slots.iter().filter(|s| s.has_key && s.enabled).count();
+    let healthy_count = slots
+        .iter()
+        .filter(|s| s.has_key && s.enabled && s.health == kotha_core::KeyHealth::Healthy)
+        .count();
+    KeysUpdatedPayload {
+        strategy: pool.strategy,
+        keys: slots.clone(),
+        slots,
+        configured_count,
+        healthy_count,
+    }
+}
+
+fn emit_keys_updated(app: &AppHandle, state: &AppState) -> KeysUpdatedPayload {
+    let payload = {
+        let mut pool = state.key_pool.lock().unwrap();
+        build_keys_payload(&mut pool)
+    };
+    let _ = app.emit(EVENT_KEYS_UPDATED, &payload);
+    payload
+}
+
+fn emit_vault_updated(app: &AppHandle, state: &AppState) {
+    if let Ok(entries) = state.vault.list_entries() {
+        let _ = app.emit(EVENT_VAULT_UPDATED, entries);
+    }
+}
+
+fn sync_tray_visuals(app: &AppHandle, is_live: bool, config: &AppConfig) {
+    let state = app.state::<AppState>();
+    let Ok(guard) = state.tray_handles.lock() else {
+        return;
+    };
+    let Some(handles) = guard.as_ref() else {
+        return;
+    };
+
+    let icon_bytes = if is_live { TRAY_LIVE_PNG } else { TRAY_IDLE_PNG };
+    if let Ok(img) = Image::from_bytes(icon_bytes) {
+        let _ = handles.tray.set_icon(Some(img));
+    }
+    let _ = handles.dictate_item.set_text(if is_live {
+        "Stop Dictation"
+    } else {
+        "Start Dictation"
+    });
+    let _ = handles
+        .mode_smart_item
+        .set_checked(config.transcription_mode == TranscriptionMode::Smart);
+    let _ = handles
+        .mode_verbatim_item
+        .set_checked(config.transcription_mode == TranscriptionMode::Verbatim);
+    let _ = handles
+        .autostart_item
+        .set_checked(config.launch_at_startup);
+}
+
+fn schedule_hud_idle_or_hide(app: &AppHandle, state: &AppState, delay_ms: u64) {
+    let gen = state.hud_generation.load(Ordering::SeqCst);
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        let st = handle.state::<AppState>();
+        if st.hud_generation.load(Ordering::SeqCst) != gen || st.is_dictating() {
+            return;
+        }
+        let cfg = st.current_config();
+        emit_hud_state(&handle, &st, HudStatePayload::idle(&cfg));
+        if cfg.keep_idle_pill_docked {
+            window_ctrl::show_overlay_without_focus(&handle, cfg.pill_position);
+        } else {
+            window_ctrl::hide_overlay_window_now(&handle);
+        }
+    });
+}
+
+async fn start_dictation_internal(
+    app: &AppHandle,
+    state: &AppState,
+    source_text: Option<String>,
+    test_pad_mode: Option<bool>,
+) -> Result<(), String> {
+    let _op_guard = state.session_op_lock.lock().await;
+
+    if state.is_dictating() {
+        return Err("A dictation session is already active.".to_string());
+    }
+
+    let cfg = state.current_config();
+    let is_voice_edit = cfg.transcription_mode == TranscriptionMode::Smart
+        && source_text
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+    let generation = state.hud_generation.fetch_add(1, Ordering::SeqCst) + 1;
+
+    // Detect foreground target app BEFORE showing HUD overlay
+    let detected_app = if test_pad_mode == Some(true) {
+        None
+    } else {
+        injector::detect_foreground_app()
+    };
+    let is_studio_foreground = detected_app
+        .as_ref()
+        .map(|a| {
+            a.window_title.eq_ignore_ascii_case("Justsay")
+                || a.window_title.eq_ignore_ascii_case("Kotha Studio")
+        })
+        .unwrap_or(false);
+    let is_test_pad = match test_pad_mode {
+        Some(explicit) => explicit,
+        None => is_voice_edit || is_studio_foreground,
+    };
+    let target_app = if is_test_pad { None } else { detected_app };
+    let target_name = target_app.as_ref().map(|a| a.display_name.clone());
+    let target_hwnd = target_app.as_ref().and_then(|a| a.hwnd);
+    let target_shift_enter = target_app
+        .as_ref()
+        .map(|a| {
+            injector::select_paste_profile(&cfg, &a.process_name, &a.window_title)
+                .shift_enter_newlines
+        })
+        .unwrap_or(false);
+
+    if let Some(app_clone) = target_app.clone() {
+        let data_dir = state.data_dir.clone();
+        std::thread::spawn(move || {
+            let _ = app_icons::cache_icon_for_app(&data_dir, &app_clone);
+        });
+    }
+
+    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<LiveSessionEvent>();
+    let live_opts = LiveSessionOptions {
+        setup: SessionSetupOptions {
+            mode: cfg.transcription_mode,
+            vad_mode: cfg.vad_mode,
+            custom_vocabulary: cfg.custom_vocabulary.clone(),
+            language_codes: cfg.language_codes.clone(),
+            source_text,
+            resumption_handle: None,
+        },
+        debug_drop_after_bytes: None,
+    };
+
+    let live_session = match LiveSession::start(
+        state.key_pool.clone(),
+        Some(state.keys_path.clone()),
+        state.vault.clone(),
+        live_opts,
+        Some(ev_tx),
+    ) {
+        Ok(s) => s,
+        Err(e) => {
+            let msg = e.to_string();
+            let mut err_hud = HudStatePayload::idle(&cfg);
+            err_hud.status = HudStatus::Error;
+            err_hud.target_app = target_name;
+            err_hud.is_test_pad = is_test_pad;
+            err_hud.is_voice_edit = is_voice_edit;
+            err_hud.message = Some(msg.clone());
+            window_ctrl::show_overlay_without_focus(app, cfg.pill_position);
+            emit_hud_state(app, state, err_hud);
+            schedule_hud_idle_or_hide(app, state, 2800);
+            app.state::<HotkeyController>().set_active_trigger(ActiveTrigger::None);
+            return Err(msg);
+        }
+    };
+
+    let live_slot = Arc::new(Mutex::new(Some(live_session)));
+    let live_for_mic = live_slot.clone();
+    let app_for_levels = app.clone();
+
+    let audio_capture = match AudioCapture::start(
+        cfg.microphone_device.clone(),
+        move |pcm_bytes| {
+            if let Ok(guard) = live_for_mic.lock() {
+                if let Some(session) = guard.as_ref() {
+                    session.push_pcm16le(pcm_bytes);
+                }
+            }
+        },
+        move |levels| {
+            let _ = app_for_levels.emit(EVENT_AUDIO_LEVELS, levels);
+        },
+    ) {
+        Ok(cap) => cap,
+        Err(mic_err) => {
+            if let Some(session) = live_slot.lock().ok().and_then(|mut g| g.take()) {
+                session.cancel().await;
+            }
+            let mut err_hud = HudStatePayload::idle(&cfg);
+            err_hud.status = HudStatus::Error;
+            err_hud.target_app = target_name;
+            err_hud.is_test_pad = is_test_pad;
+            err_hud.is_voice_edit = is_voice_edit;
+            err_hud.message = Some(mic_err.clone());
+            window_ctrl::show_overlay_without_focus(app, cfg.pill_position);
+            emit_hud_state(app, state, err_hud);
+            schedule_hud_idle_or_hide(app, state, 2800);
+            app.state::<HotkeyController>().set_active_trigger(ActiveTrigger::None);
+            return Err(mic_err);
+        }
+    };
+
+    sound_fx::play(sound_fx::SoundCue::Start, cfg.sound_effects_enabled);
+
+    let live_typing_mode = cfg.live_typing_mode;
+    let live_typed_text = Arc::new(Mutex::new(String::new()));
+    let live_typed_for_events = live_typed_text.clone();
+    let live_typing_active = !is_test_pad && live_typing_mode != LiveTypingMode::Off;
+
+    let started_at = Instant::now();
+    let started_at_ms = Utc::now().timestamp_millis().max(0) as u64;
+    let initial_hud = HudStatePayload {
+        status: HudStatus::Connecting,
+        mode: cfg.transcription_mode,
+        vad_mode: cfg.vad_mode,
+        interim_text: String::new(),
+        final_text: String::new(),
+        detected_language: None,
+        target_app: target_name.clone(),
+        api_key_slot: None,
+        active_slot: None,
+        from_slot: None,
+        to_slot: None,
+        message: None,
+        started_at_ms: Some(started_at_ms),
+        elapsed_ms: 0,
+        is_test_pad,
+        is_voice_edit,
+        session_recovered: false,
+    };
+
+    window_ctrl::show_overlay_without_focus(app, cfg.pill_position);
+    emit_hud_state(app, state, initial_hud);
+    sync_tray_visuals(app, true, &cfg);
+    hotkey::register_escape_cancel(app);
+
+    let app_events = app.clone();
+    let event_task = tauri::async_runtime::spawn(async move {
+        let mut prev_interim = String::new();
+        let mut committed_final = String::new();
+
+        while let Some(ev) = ev_rx.recv().await {
+            let st = app_events.state::<AppState>();
+            if st.hud_generation.load(Ordering::SeqCst) != generation {
+                break;
+            }
+            let mut hud = st
+                .hud_state
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_else(|_| HudStatePayload::idle(&st.current_config()));
+            hud.elapsed_ms = started_at.elapsed().as_millis() as u64;
+
+            match ev {
+                LiveSessionEvent::Connecting {
+                    slot,
+                    reconnecting,
+                    ..
+                } => {
+                    hud.api_key_slot = Some(slot);
+                    hud.active_slot = Some(slot);
+                    if reconnecting {
+                        hud.status = HudStatus::Recovering;
+                    } else if hud.status == HudStatus::Idle {
+                        hud.status = HudStatus::Connecting;
+                    }
+                }
+                LiveSessionEvent::Connected { slot, reconnected } => {
+                    hud.status = HudStatus::Listening;
+                    hud.api_key_slot = Some(slot);
+                    hud.active_slot = Some(slot);
+                    if reconnected {
+                        hud.session_recovered = true;
+                        hud.message = Some("Recovered".to_string());
+                    } else {
+                        hud.message = None;
+                    }
+                }
+                LiveSessionEvent::InterimTranscript {
+                    text,
+                    detected_language,
+                } => {
+                    hud.status = HudStatus::Listening;
+                    hud.interim_text = text.clone();
+                    if detected_language.is_some() {
+                        hud.detected_language = detected_language;
+                    }
+                    if live_typing_active {
+                        let stable_word_prefix = {
+                            let mut end_byte = 0usize;
+                            for (a, (b_idx, b)) in
+                                prev_interim.chars().zip(text.char_indices())
+                            {
+                                if a != b {
+                                    break;
+                                }
+                                end_byte = b_idx + b.len_utf8();
+                            }
+                            let common = &text[..end_byte];
+                            if let Some(ws_idx) = common.rfind(char::is_whitespace) {
+                                common[..ws_idx].trim_end().to_string()
+                            } else {
+                                String::new()
+                            }
+                        };
+                        prev_interim = text;
+                        if !stable_word_prefix.is_empty() {
+                            let desired = if committed_final.is_empty() {
+                                stable_word_prefix
+                            } else {
+                                format!("{committed_final} {stable_word_prefix}")
+                            };
+                            let already = live_typed_for_events
+                                .lock()
+                                .map(|g| g.clone())
+                                .unwrap_or_default();
+                            if desired.len() > already.len() && desired.starts_with(&already) {
+                                let already_c = already.clone();
+                                let desired_c = desired.clone();
+                                let applied = tokio::task::spawn_blocking(move || {
+                                    injector::apply_live_text_delta(
+                                        &already_c,
+                                        &desired_c,
+                                        target_hwnd,
+                                        target_shift_enter,
+                                        0,
+                                    )
+                                })
+                                .await
+                                .ok()
+                                .and_then(|r| r.ok())
+                                .unwrap_or(false);
+                                if applied {
+                                    if let Ok(mut g) = live_typed_for_events.lock() {
+                                        *g = desired;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                LiveSessionEvent::FinalTranscript {
+                    text,
+                    detected_language,
+                } => {
+                    hud.final_text = text.clone();
+                    hud.interim_text.clear();
+                    if detected_language.is_some() {
+                        hud.detected_language = detected_language;
+                    }
+                    if live_typing_active {
+                        prev_interim.clear();
+                        committed_final = text.trim().to_string();
+                        if !committed_final.is_empty() {
+                            let already = live_typed_for_events
+                                .lock()
+                                .map(|g| g.clone())
+                                .unwrap_or_default();
+                            let desired = committed_final.clone();
+                            let applied = tokio::task::spawn_blocking(move || {
+                                injector::apply_live_text_delta(
+                                    &already,
+                                    &desired,
+                                    target_hwnd,
+                                    target_shift_enter,
+                                    120,
+                                )
+                            })
+                            .await
+                            .ok()
+                            .and_then(|r| r.ok())
+                            .unwrap_or(false);
+                            if applied {
+                                if let Ok(mut g) = live_typed_for_events.lock() {
+                                    *g = committed_final.clone();
+                                }
+                            }
+                        }
+                    }
+                }
+                LiveSessionEvent::Recovering {
+                    reason,
+                    from_slot,
+                    to_slot,
+                } => {
+                    hud.status = HudStatus::Recovering;
+                    hud.session_recovered = true;
+                    hud.api_key_slot = Some(to_slot);
+                    hud.active_slot = Some(to_slot);
+                    hud.from_slot = Some(from_slot);
+                    hud.to_slot = Some(to_slot);
+                    hud.message = Some(reason);
+                }
+                LiveSessionEvent::Warning { message } => {
+                    hud.message = Some(message);
+                }
+            }
+
+            emit_hud_state(&app_events, &st, hud);
+        }
+    });
+
+    if let Ok(mut guard) = state.active_dictation.lock() {
+        *guard = Some(ActiveDictation {
+            live_session: live_slot,
+            audio_capture: Some(audio_capture),
+            started_at,
+            target_app,
+            test_pad_mode: is_test_pad,
+            mode: cfg.transcription_mode,
+            vad_mode: cfg.vad_mode,
+            live_typing_mode,
+            live_typed_text,
+            event_task,
+        });
+    }
+
+    Ok(())
+}
+
+async fn stop_dictation_internal(
+    app: &AppHandle,
+    state: &AppState,
+) -> Result<DictationStopResult, String> {
+    let mut active = {
+        let _op_guard = state.session_op_lock.lock().await;
+        app.state::<HotkeyController>().set_active_trigger(ActiveTrigger::None);
+        hotkey::unregister_escape_cancel(app);
+        let taken = state
+            .active_dictation
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
+        match taken {
+            Some(a) => a,
+            None => return Err("No active dictation session.".to_string()),
+        }
+    };
+
+    let cfg = state.current_config();
+    sound_fx::play(sound_fx::SoundCue::End, cfg.sound_effects_enabled);
+    let gen = state.hud_generation.fetch_add(1, Ordering::SeqCst) + 1;
+
+    // Emit minimal Processing state while finalizing audio & transcript
+    let mut proc_hud = state
+        .hud_state
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| HudStatePayload::idle(&cfg));
+    proc_hud.status = HudStatus::Processing;
+    proc_hud.elapsed_ms = active.started_at.elapsed().as_millis() as u64;
+    proc_hud.message = None;
+    let prev_is_voice_edit = proc_hud.is_voice_edit;
+    let prev_from_slot = proc_hud.from_slot;
+    let prev_to_slot = proc_hud.to_slot;
+    emit_hud_state(app, state, proc_hud);
+
+    // Stop mic capture synchronously on blocking pool (flushes trailing partial PCM < 100ms)
+    if let Some(mut cap) = active.audio_capture.take() {
+        let _ = tokio::task::spawn_blocking(move || {
+            cap.stop();
+        })
+        .await;
+    }
+
+    let live_session = active
+        .live_session
+        .lock()
+        .ok()
+        .and_then(|mut g| g.take())
+        .ok_or_else(|| "Live session already consumed.".to_string())?;
+
+    let outcome_res = if active.live_typing_mode == LiveTypingMode::LiveDirect && !active.test_pad_mode {
+        live_session.finish_instant().await
+    } else {
+        live_session.finish().await
+    };
+    active.event_task.abort();
+    sync_tray_visuals(app, false, &cfg);
+
+    let outcome = match outcome_res {
+        Ok(o) => o,
+        Err(e) => {
+            let msg = e.to_string();
+            let mut err_hud = HudStatePayload::idle(&cfg);
+            err_hud.status = HudStatus::Error;
+            err_hud.message = Some(msg.clone());
+            emit_hud_state(app, state, err_hud);
+            emit_keys_updated(app, state);
+            schedule_hud_idle_or_hide(app, state, 2800);
+            return Err(msg);
+        }
+    };
+
+    let raw_transcript = outcome.transcript.trim().to_string();
+    let processed_text = if raw_transcript.is_empty() {
+        String::new()
+    } else {
+        cfg.apply_snippets(&raw_transcript)
+    };
+
+    let mut insertion_status = "Empty".to_string();
+    let mut final_target_app = active.target_app.as_ref().map(|a| a.display_name.clone());
+    let hud_status;
+    let mut hud_msg: Option<String> = None;
+    let mut hide_delay_ms = 650u64;
+
+    if processed_text.trim().is_empty() {
+        hud_status = HudStatus::Error;
+        hud_msg = Some(if outcome.duration_ms < 250 {
+            "Too short".to_string()
+        } else {
+            "No speech".to_string()
+        });
+        hide_delay_ms = 1600;
+    } else if active.test_pad_mode {
+        insertion_status = "TestPad".to_string();
+        hud_status = HudStatus::Inserted;
+        hud_msg = None;
+        hide_delay_ms = 650;
+    } else {
+        let already_typed = active
+            .live_typed_text
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+
+        let applied_via_delta = if active.live_typing_mode != LiveTypingMode::Off
+            && !already_typed.is_empty()
+        {
+            let target_hwnd = active.target_app.as_ref().and_then(|a| a.hwnd);
+            let shift_enter = active
+                .target_app
+                .as_ref()
+                .map(|a| {
+                    injector::select_paste_profile(&cfg, &a.process_name, &a.window_title)
+                        .shift_enter_newlines
+                })
+                .unwrap_or(false);
+            let desired_text = processed_text.clone();
+            tokio::task::spawn_blocking(move || {
+                injector::apply_live_text_delta(
+                    &already_typed,
+                    &desired_text,
+                    target_hwnd,
+                    shift_enter,
+                    240,
+                )
+            })
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .unwrap_or(false)
+        } else {
+            false
+        };
+
+        if applied_via_delta {
+            insertion_status = InsertionStatus::Inserted.as_str().to_string();
+            hud_status = HudStatus::Inserted;
+            hud_msg = None;
+            hide_delay_ms = 650;
+        } else {
+            let text_for_inject = processed_text.clone();
+            let cfg_for_inject = cfg.clone();
+            let fallback_app = active.target_app.clone();
+            let inj = tokio::task::spawn_blocking(move || {
+                injector::inject_text(&text_for_inject, &cfg_for_inject, fallback_app.as_ref())
+            })
+            .await
+            .map_err(|e| format!("Injector task failed: {e}"))?;
+
+            insertion_status = inj.status.as_str().to_string();
+            if inj.target_app.is_some() {
+                final_target_app = inj.target_app;
+            }
+            match inj.status {
+                InsertionStatus::Inserted => {
+                    hud_status = HudStatus::Inserted;
+                    hud_msg = None;
+                    hide_delay_ms = 650;
+                }
+                InsertionStatus::CopiedFallback => {
+                    hud_status = HudStatus::CopiedFallback;
+                    hud_msg = Some("Copied".to_string());
+                    hide_delay_ms = 1400;
+                }
+                InsertionStatus::Empty => {
+                    hud_status = HudStatus::Idle;
+                }
+            }
+        }
+    }
+
+    let target_app_icon = active
+        .target_app
+        .as_ref()
+        .and_then(|app_info| app_icons::cache_icon_for_app(&state.data_dir, app_info));
+
+    // Persist Audio Vault entry whenever audible/non-trivial audio was recorded
+    if outcome.duration_ms >= 200 || !processed_text.is_empty() {
+        let entry = VaultEntry {
+            id: outcome.recording_id.clone(),
+            created_at: Utc::now(),
+            wav_filename: outcome.wav_filename.clone(),
+            duration_ms: outcome.duration_ms,
+            rms_dbfs: outcome.rms_dbfs,
+            transcript: processed_text.clone(),
+            detected_language: outcome.detected_language.clone(),
+            mode: active.mode,
+            target_app: final_target_app.clone(),
+            target_app_icon,
+            insertion_status: insertion_status.clone(),
+            api_key_slot: Some(outcome.api_key_slot),
+            session_recovered: outcome.session_recovered,
+            word_count: processed_text.split_whitespace().count(),
+        };
+        if let Err(e) = state.vault.upsert_entry(entry) {
+            tracing::warn!("Failed to persist Audio Vault entry: {e}");
+        }
+    } else if outcome.wav_path.exists() {
+        let _ = std::fs::remove_file(&outcome.wav_path);
+    }
+
+    emit_vault_updated(app, state);
+    emit_keys_updated(app, state);
+
+    if state.hud_generation.load(Ordering::SeqCst) == gen {
+        emit_hud_state(
+            app,
+            state,
+            HudStatePayload {
+                status: hud_status,
+                mode: active.mode,
+                vad_mode: active.vad_mode,
+                interim_text: String::new(),
+                final_text: processed_text.clone(),
+                detected_language: outcome.detected_language.clone(),
+                target_app: final_target_app.clone(),
+                api_key_slot: Some(outcome.api_key_slot),
+                active_slot: Some(outcome.api_key_slot),
+                from_slot: prev_from_slot,
+                to_slot: prev_to_slot,
+                message: hud_msg,
+                started_at_ms: None,
+                elapsed_ms: outcome.duration_ms,
+                is_test_pad: active.test_pad_mode,
+                is_voice_edit: prev_is_voice_edit,
+                session_recovered: outcome.session_recovered,
+            },
+        );
+        schedule_hud_idle_or_hide(app, state, hide_delay_ms);
+    }
+
+    Ok(DictationStopResult {
+        recording_id: outcome.recording_id,
+        transcript: processed_text,
+        detected_language: outcome.detected_language,
+        duration_ms: outcome.duration_ms,
+        insertion_status,
+        target_app: final_target_app,
+        api_key_slot: outcome.api_key_slot,
+        session_recovered: outcome.session_recovered,
+        used_replay_fallback: outcome.used_replay_fallback,
+        latency_ms: outcome.latency_ms,
+    })
+}
+
+async fn cancel_dictation_internal(app: &AppHandle, state: &AppState) -> Result<(), String> {
+    let mut active = {
+        let _op_guard = state.session_op_lock.lock().await;
+        app.state::<HotkeyController>().set_active_trigger(ActiveTrigger::None);
+        hotkey::unregister_escape_cancel(app);
+        state
+            .active_dictation
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take())
+    };
+
+    let cfg = state.current_config();
+    if active.is_some() {
+        sound_fx::play(sound_fx::SoundCue::Cancel, cfg.sound_effects_enabled);
+    }
+    sync_tray_visuals(app, false, &cfg);
+    state.hud_generation.fetch_add(1, Ordering::SeqCst);
+
+    if let Some(ref mut session_act) = active {
+        if let Some(mut cap) = session_act.audio_capture.take() {
+            let _ = tokio::task::spawn_blocking(move || {
+                cap.stop();
+            })
+            .await;
+        }
+        if let Some(live) = session_act
+            .live_session
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take())
+        {
+            live.cancel().await;
+        }
+        session_act.event_task.abort();
+    }
+
+    emit_hud_state(app, state, HudStatePayload::idle(&cfg));
+    if cfg.keep_idle_pill_docked {
+        window_ctrl::show_overlay_without_focus(app, cfg.pill_position);
+    } else {
+        window_ctrl::hide_overlay_window_now(app);
+    }
+    Ok(())
+}
+
+pub(crate) async fn hotkey_start_dictation(app: AppHandle, trigger: ActiveTrigger) {
+    let state = app.state::<AppState>();
+    if let Err(err) = start_dictation_internal(&app, &state, None, Some(false)).await {
+        tracing::warn!("Hotkey start dictation failed ({trigger:?}): {err}");
+    }
+}
+
+pub(crate) async fn hotkey_stop_dictation(app: AppHandle) {
+    let state = app.state::<AppState>();
+    if let Err(err) = stop_dictation_internal(&app, &state).await {
+        tracing::debug!("Hotkey stop dictation skipped/failed: {err}");
+    }
+}
+
+pub(crate) async fn hotkey_toggle_dictation(app: AppHandle) {
+    let state = app.state::<AppState>();
+    if state.is_dictating() {
+        let _ = stop_dictation_internal(&app, &state).await;
+    } else {
+        app.state::<HotkeyController>()
+            .set_active_trigger(ActiveTrigger::Toggle);
+        if let Err(err) = start_dictation_internal(&app, &state, None, Some(false)).await {
+            tracing::warn!("Hotkey toggle dictation failed: {err}");
+        }
+    }
+}
+
+pub(crate) async fn hotkey_cancel_dictation(app: AppHandle) {
+    let state = app.state::<AppState>();
+    if state.is_dictating() {
+        let _ = cancel_dictation_internal(&app, &state).await;
+    }
+}
+
+fn apply_config_update(
+    app: &AppHandle,
+    state: &AppState,
+    mut next: AppConfig,
+) -> Result<AppConfig, String> {
+    next.sanitize();
+    hotkey::validate_shortcut(&next.push_to_talk_shortcut)?;
+    hotkey::validate_shortcut(&next.toggle_shortcut)?;
+
+    next.save_to_file(&state.config_path)
+        .map_err(|e| format!("Failed to save config: {e}"))?;
+
+    if next.launch_at_startup {
+        if let Err(e) = app.autolaunch().enable() {
+            tracing::warn!("Could not enable OS autostart: {e}");
+        }
+    } else if let Err(e) = app.autolaunch().disable() {
+        tracing::warn!("Could not disable OS autostart: {e}");
+    }
+
+    if let Ok(mut guard) = state.config.lock() {
+        *guard = next.clone();
+    }
+
+    hotkey::sync_shortcuts(app, &next)?;
+    sync_tray_visuals(app, state.is_dictating(), &next);
+
+    if !state.is_dictating() {
+        if next.keep_idle_pill_docked {
+            emit_hud_state(app, state, HudStatePayload::idle(&next));
+            window_ctrl::show_overlay_without_focus(app, next.pill_position);
+        } else {
+            window_ctrl::position_overlay_window(app, next.pill_position);
+            window_ctrl::hide_overlay_window_now(app);
+        }
+    } else {
+        window_ctrl::position_overlay_window(app, next.pill_position);
+    }
+
+    let _ = app.emit(EVENT_CONFIG_UPDATED, &next);
+    Ok(next)
+}
+
+// ---------------------------------------------------------------------------
+// Tauri IPC Commands
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+fn get_app_snapshot(app: AppHandle, state: State<'_, AppState>) -> Result<AppSnapshot, String> {
+    let config = state.current_config();
+    let key_pool = {
+        let mut pool = state
+            .key_pool
+            .lock()
+            .map_err(|_| "Key pool lock poisoned".to_string())?;
+        build_keys_payload(&mut pool)
+    };
+    let rtt_values: Vec<u64> = key_pool
+        .slots
+        .iter()
+        .filter(|s| s.has_key && s.enabled && s.health == kotha_core::KeyHealth::Healthy)
+        .filter_map(|s| s.latency_ema_ms)
+        .collect();
+    let avg_rtt_ms = if rtt_values.is_empty() {
+        None
+    } else {
+        Some(rtt_values.iter().sum::<u64>() / rtt_values.len() as u64)
+    };
+
+    let vault = state
+        .vault
+        .list_entries()
+        .map_err(|e| format!("Failed to read Audio Vault: {e}"))?;
+    let microphones = audio_capture::list_input_devices();
+    let hud_state = state
+        .hud_state
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| HudStatePayload::idle(&config));
+    let autostart_enabled = app
+        .autolaunch()
+        .is_enabled()
+        .unwrap_or(config.launch_at_startup);
+    let tray_active = state
+        .tray_handles
+        .lock()
+        .map(|g| g.is_some())
+        .unwrap_or(false);
+
+    let hydrogen_status = build_hydrogen_snapshot(&state);
+
+    Ok(AppSnapshot {
+        config,
+        keys: key_pool.keys.clone(),
+        rotation_strategy: key_pool.strategy,
+        key_pool,
+        vault,
+        microphones,
+        hud: hud_state.clone(),
+        hud_state,
+        hydrogen_status,
+        tray_active,
+        autostart_enabled,
+        data_dir: state.data_dir.display().to_string(),
+        model_id: GEMINI_TRANSCRIBE_LIVE_MODEL_ID.to_string(),
+        avg_rtt_ms,
+    })
+}
+
+#[tauri::command]
+async fn start_dictation(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    source_text: Option<String>,
+    test_pad_mode: Option<bool>,
+) -> Result<(), String> {
+    app.state::<HotkeyController>()
+        .set_active_trigger(ActiveTrigger::Command);
+    start_dictation_internal(&app, &state, source_text, test_pad_mode).await
+}
+
+#[tauri::command]
+async fn stop_dictation(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<DictationStopResult, String> {
+    stop_dictation_internal(&app, &state).await
+}
+
+#[tauri::command]
+async fn cancel_dictation(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    cancel_dictation_internal(&app, &state).await
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+fn simulate_hud_state(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    status: String,
+    message: Option<String>,
+    target_app: Option<String>,
+    active_slot: Option<usize>,
+    from_slot: Option<usize>,
+    to_slot: Option<usize>,
+    interim_text: Option<String>,
+    final_text: Option<String>,
+    detected_language: Option<String>,
+    mode: Option<TranscriptionMode>,
+) -> Result<HudStatePayload, String> {
+    let parsed = HudStatus::from_input(&status)?;
+    let cfg = state.current_config();
+    state.hud_generation.fetch_add(1, Ordering::SeqCst);
+
+    let (default_interim, default_final, default_msg) = match parsed {
+        HudStatus::Idle => (String::new(), String::new(), None),
+        HudStatus::Connecting => (String::new(), String::new(), None),
+        HudStatus::Listening => (
+            "আমি এখন WhatsApp-এ বাংলা এবং English মিশিয়ে কথা বলছি…".to_string(),
+            String::new(),
+            None,
+        ),
+        HudStatus::Recovering => (
+            "Replaying buffered speech cleanly…".to_string(),
+            String::new(),
+            Some("Reconnecting".to_string()),
+        ),
+        HudStatus::Processing => (
+            String::new(),
+            "Sending message to team on WhatsApp".to_string(),
+            None,
+        ),
+        HudStatus::Inserted => (
+            String::new(),
+            "Hey team, joining the call in five minutes — সব রেডি!".to_string(),
+            None,
+        ),
+        HudStatus::CopiedFallback => (
+            String::new(),
+            "Hey team, joining the call in five minutes!".to_string(),
+            Some("Copied".to_string()),
+        ),
+        HudStatus::Error => (
+            String::new(),
+            String::new(),
+            Some("Simulated error state".to_string()),
+        ),
+    };
+
+    let resolved_slot = active_slot.or(Some(if parsed == HudStatus::Recovering { 2 } else { 1 }));
+    let payload = HudStatePayload {
+        status: parsed,
+        mode: mode.unwrap_or(cfg.transcription_mode),
+        vad_mode: cfg.vad_mode,
+        interim_text: interim_text.unwrap_or(default_interim),
+        final_text: final_text.unwrap_or(default_final),
+        detected_language: detected_language.or_else(|| Some("bn".to_string())),
+        target_app: target_app.or_else(|| Some("WhatsApp".to_string())),
+        api_key_slot: resolved_slot,
+        active_slot: resolved_slot,
+        from_slot: from_slot.or(if parsed == HudStatus::Recovering {
+            Some(1)
+        } else {
+            None
+        }),
+        to_slot: to_slot.or(if parsed == HudStatus::Recovering {
+            Some(2)
+        } else {
+            None
+        }),
+        message: message.or(default_msg),
+        started_at_ms: if parsed == HudStatus::Listening {
+            Some(Utc::now().timestamp_millis().max(0) as u64)
+        } else {
+            None
+        },
+        elapsed_ms: if parsed == HudStatus::Idle { 0 } else { 2450 },
+        is_test_pad: false,
+        is_voice_edit: false,
+        session_recovered: parsed == HudStatus::Recovering,
+    };
+
+    emit_hud_state(&app, &state, payload.clone());
+
+    if parsed == HudStatus::Listening {
+        let bands: Vec<f32> = (0..audio_capture::LEVEL_BANDS)
+            .map(|i| {
+                let x = (i as f32 - 11.5).abs() / 11.5;
+                (0.82 * (1.0 - x * 0.65)).clamp(0.12, 0.95)
+            })
+            .collect();
+        let bars = bands.clone();
+        let _ = app.emit(
+            EVENT_AUDIO_LEVELS,
+            AudioLevelsPayload {
+                rms: 0.42,
+                bands,
+                bars,
+            },
+        );
+    }
+
+    if parsed == HudStatus::Idle && !cfg.keep_idle_pill_docked {
+        window_ctrl::hide_overlay_window_now(&app);
+    } else {
+        window_ctrl::show_overlay_without_focus(&app, cfg.pill_position);
+    }
+
+    Ok(payload)
+}
+
+#[tauri::command]
+fn show_studio_window(app: AppHandle) -> Result<(), String> {
+    window_ctrl::show_and_focus_studio(&app);
+    Ok(())
+}
+
+#[tauri::command]
+fn hide_overlay_window(app: AppHandle) -> Result<(), String> {
+    window_ctrl::hide_overlay_window_now(&app);
+    Ok(())
+}
+
+#[tauri::command]
+fn set_overlay_visible(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    visible: bool,
+) -> Result<(), String> {
+    if visible {
+        let cfg = state.current_config();
+        window_ctrl::show_overlay_without_focus(&app, cfg.pill_position);
+    } else {
+        window_ctrl::hide_overlay_window_now(&app);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn save_config(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    config: AppConfig,
+) -> Result<AppConfig, String> {
+    apply_config_update(&app, &state, config)
+}
+
+#[tauri::command]
+fn set_api_key(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    slot: usize,
+    key: Option<String>,
+    label: Option<String>,
+    enabled: Option<bool>,
+) -> Result<KeysUpdatedPayload, String> {
+    {
+        let mut pool = state
+            .key_pool
+            .lock()
+            .map_err(|_| "Key pool lock poisoned".to_string())?;
+
+        let trimmed_key = key.as_deref().map(str::trim).unwrap_or("");
+        if trimmed_key.is_empty() {
+            // Preserve existing stored API key when updating label or enabled toggle alone
+            let existing = pool
+                .slots
+                .iter()
+                .find(|s| s.slot == slot)
+                .map(|s| s.key.clone())
+                .ok_or_else(|| format!("Slot must be 1..={}", kotha_core::MAX_API_KEYS))?;
+            pool.set_slot_key(slot, existing, label, enabled)
+                .map_err(|e| e.to_string())?;
+        } else {
+            pool.set_slot_key(slot, trimmed_key.to_string(), label, enabled)
+                .map_err(|e| e.to_string())?;
+        }
+
+        pool.save_to_file(&state.keys_path)
+            .map_err(|e| format!("Failed to persist keys: {e}"))?;
+    }
+    Ok(emit_keys_updated(&app, &state))
+}
+
+#[tauri::command]
+fn clear_api_key(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    slot: usize,
+) -> Result<KeysUpdatedPayload, String> {
+    {
+        let mut pool = state
+            .key_pool
+            .lock()
+            .map_err(|_| "Key pool lock poisoned".to_string())?;
+        pool.clear_slot(slot).map_err(|e| e.to_string())?;
+        pool.save_to_file(&state.keys_path)
+            .map_err(|e| format!("Failed to persist keys: {e}"))?;
+    }
+    Ok(emit_keys_updated(&app, &state))
+}
+
+#[tauri::command]
+fn set_rotation_strategy(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    strategy: RotationStrategy,
+) -> Result<KeysUpdatedPayload, String> {
+    {
+        let mut pool = state
+            .key_pool
+            .lock()
+            .map_err(|_| "Key pool lock poisoned".to_string())?;
+        pool.strategy = strategy;
+        pool.save_to_file(&state.keys_path)
+            .map_err(|e| format!("Failed to persist keys: {e}"))?;
+    }
+    Ok(emit_keys_updated(&app, &state))
+}
+
+#[tauri::command]
+async fn test_api_key_slot(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    slot: usize,
+) -> Result<KeyTestResult, String> {
+    let raw_key = {
+        let pool = state
+            .key_pool
+            .lock()
+            .map_err(|_| "Key pool lock poisoned".to_string())?;
+        let found = pool
+            .slots
+            .iter()
+            .find(|s| s.slot == slot)
+            .ok_or_else(|| format!("Invalid slot {slot}; expected 1..=5"))?;
+        found.key.clone()
+    };
+
+    let result = test_api_key(&raw_key, Some(slot)).await;
+
+    if !raw_key.trim().is_empty() {
+        let mut pool = state
+            .key_pool
+            .lock()
+            .map_err(|_| "Key pool lock poisoned".to_string())?;
+        pool.record_test_result(
+            slot,
+            result.ok,
+            result.latency_ms,
+            result.failure_kind,
+            if result.ok {
+                None
+            } else {
+                Some(result.message.clone())
+            },
+            Utc::now(),
+        );
+        let _ = pool.save_to_file(&state.keys_path);
+    }
+
+    emit_keys_updated(&app, &state);
+    Ok(result)
+}
+
+#[tauri::command]
+async fn test_all_api_keys(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Vec<KeyTestResult>, String> {
+    let targets: Vec<(usize, String)> = {
+        let pool = state
+            .key_pool
+            .lock()
+            .map_err(|_| "Key pool lock poisoned".to_string())?;
+        pool.slots
+            .iter()
+            .filter(|s| !s.key.trim().is_empty())
+            .map(|s| (s.slot, s.key.clone()))
+            .collect()
+    };
+
+    if targets.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut set = tokio::task::JoinSet::new();
+    for (slot, raw_key) in targets {
+        set.spawn(async move { test_api_key(&raw_key, Some(slot)).await });
+    }
+
+    let mut results = Vec::new();
+    while let Some(res) = set.join_next().await {
+        if let Ok(r) = res {
+            results.push(r);
+        }
+    }
+    results.sort_by_key(|r| r.slot.unwrap_or(usize::MAX));
+
+    {
+        let mut pool = state
+            .key_pool
+            .lock()
+            .map_err(|_| "Key pool lock poisoned".to_string())?;
+        let now = Utc::now();
+        for r in &results {
+            if let Some(slot) = r.slot {
+                pool.record_test_result(
+                    slot,
+                    r.ok,
+                    r.latency_ms,
+                    r.failure_kind,
+                    if r.ok { None } else { Some(r.message.clone()) },
+                    now,
+                );
+            }
+        }
+        let _ = pool.save_to_file(&state.keys_path);
+    }
+
+    emit_keys_updated(&app, &state);
+    Ok(results)
+}
+
+#[tauri::command]
+fn list_vault_entries(state: State<'_, AppState>) -> Result<Vec<VaultEntry>, String> {
+    state
+        .vault
+        .list_entries()
+        .map_err(|e| format!("Failed to read Audio Vault: {e}"))
+}
+
+#[tauri::command]
+fn get_vault_audio_base64(state: State<'_, AppState>, id: String) -> Result<String, String> {
+    let entry = state
+        .vault
+        .get_entry(&id)
+        .map_err(|e| format!("Failed to query Audio Vault: {e}"))?
+        .ok_or_else(|| format!("Audio Vault entry '{id}' not found"))?;
+    let wav_path = state.vault.wav_path(&entry.wav_filename);
+    let bytes = std::fs::read(&wav_path)
+        .map_err(|e| format!("Failed to read WAV file {}: {e}", wav_path.display()))?;
+    Ok(BASE64.encode(&bytes))
+}
+
+#[tauri::command]
+fn get_app_icons_map(state: State<'_, AppState>) -> std::collections::HashMap<String, String> {
+    app_icons::load_cached_icons_map(&state.data_dir)
+}
+
+#[tauri::command]
+async fn retranscribe_vault_entry(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<VaultEntry, String> {
+    let mut entry = state
+        .vault
+        .get_entry(&id)
+        .map_err(|e| format!("Failed to query Audio Vault: {e}"))?
+        .ok_or_else(|| format!("Audio Vault entry '{id}' not found"))?;
+    let wav_path = state.vault.wav_path(&entry.wav_filename);
+    if !wav_path.exists() {
+        return Err(format!("WAV recording missing at {}", wav_path.display()));
+    }
+
+    let cfg = state.current_config();
+    let setup = SessionSetupOptions {
+        mode: cfg.transcription_mode,
+        vad_mode: cfg.vad_mode,
+        custom_vocabulary: cfg.custom_vocabulary.clone(),
+        language_codes: cfg.language_codes.clone(),
+        source_text: None,
+        resumption_handle: None,
+    };
+
+    let replay = transcribe_saved_wav(
+        state.key_pool.clone(),
+        Some(state.keys_path.clone()),
+        &wav_path,
+        &setup,
+        None,
+    )
+    .await
+    .map_err(|e| {
+        emit_keys_updated(&app, &state);
+        e.to_string()
+    })?;
+
+    let final_text = if replay.transcript.trim().is_empty() {
+        String::new()
+    } else {
+        cfg.apply_snippets(replay.transcript.trim())
+    };
+    entry.mode = cfg.transcription_mode;
+    update_vault_entry_transcript(
+        &state.vault,
+        &mut entry,
+        final_text,
+        replay.detected_language,
+        replay.api_key_slot,
+    )
+    .map_err(|e| format!("Failed to update Audio Vault entry: {e}"))?;
+
+    emit_vault_updated(&app, &state);
+    emit_keys_updated(&app, &state);
+    Ok(entry)
+}
+
+#[tauri::command]
+fn delete_vault_entry(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<bool, String> {
+    let removed = state
+        .vault
+        .delete_entry(&id)
+        .map_err(|e| format!("Failed to delete Audio Vault entry: {e}"))?;
+    if removed {
+        emit_vault_updated(&app, &state);
+    }
+    Ok(removed)
+}
+
+#[tauri::command]
+fn list_microphones() -> Vec<AudioDeviceInfo> {
+    audio_capture::list_input_devices()
+}
+
+#[tauri::command]
+fn export_portable_config(state: State<'_, AppState>) -> Result<String, String> {
+    let bundle = PortableConfigBundle {
+        exported_at: Utc::now().to_rfc3339(),
+        config: state.current_config(),
+    };
+    serde_json::to_string_pretty(&bundle)
+        .map_err(|e| format!("Failed to serialize portable config: {e}"))
+}
+
+#[tauri::command]
+fn import_portable_config(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    json: String,
+) -> Result<AppConfig, String> {
+    let parsed_cfg = if let Ok(bundle) = serde_json::from_str::<PortableConfigBundle>(&json) {
+        bundle.config
+    } else {
+        serde_json::from_str::<AppConfig>(&json)
+            .map_err(|e| format!("Invalid portable configuration JSON: {e}"))?
+    };
+    apply_config_update(&app, &state, parsed_cfg)
+}
+
+#[tauri::command]
+fn copy_to_clipboard(text: String) -> Result<(), String> {
+    injector::copy_text_to_clipboard(&text)
+}
+
+#[tauri::command]
+fn set_hotkeys_suspended(app: AppHandle, suspended: bool) -> Result<(), String> {
+    app.state::<HotkeyController>().set_suspended(suspended);
+    Ok(())
+}
+
+#[tauri::command]
+async fn toggle_dictation(app: AppHandle) -> Result<(), String> {
+    hotkey_toggle_dictation(app).await;
+    Ok(())
+}
+
+#[tauri::command]
+fn set_overlay_hit_rect(x: f64, y: f64, width: f64, height: f64) -> Result<(), String> {
+    window_ctrl::update_overlay_hit_rect(window_ctrl::LogicalHitRect {
+        x,
+        y,
+        width,
+        height,
+    });
+    Ok(())
+}
+
+#[tauri::command]
+fn get_hydrogen_status(state: State<'_, AppState>) -> Result<HydrogenStatusSnapshot, String> {
+    Ok(build_hydrogen_snapshot(&state))
+}
+
+#[tauri::command]
+async fn run_hydrogen_vocab_sync_now(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<HydrogenSyncOutcome, String> {
+    run_hydrogen_sync_cycle(&app, &state, true).await
+}
+
+fn spawn_hydrogen_vocab_scheduler(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(15)).await;
+        loop {
+            let state = app.state::<AppState>();
+            if let Err(err) = run_hydrogen_sync_cycle(&app, &state, false).await {
+                tracing::debug!("Hydrogen auto-vocab check: {err}");
+            }
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        }
+    });
+}
+
+fn setup_tray(app: &AppHandle, cfg: &AppConfig) -> Result<(), String> {
+    let dictate_item = MenuItem::with_id(
+        app,
+        "dictate_toggle",
+        "Start Dictation",
+        true,
+        None::<&str>,
+    )
+    .map_err(|e| e.to_string())?;
+    let open_studio_item = MenuItem::with_id(
+        app,
+        "open_studio",
+        "Open Justsay",
+        true,
+        None::<&str>,
+    )
+    .map_err(|e| e.to_string())?;
+
+    let mode_smart_item = CheckMenuItem::with_id(
+        app,
+        "mode_smart",
+        "Smart Mode",
+        true,
+        cfg.transcription_mode == TranscriptionMode::Smart,
+        None::<&str>,
+    )
+    .map_err(|e| e.to_string())?;
+    let mode_verbatim_item = CheckMenuItem::with_id(
+        app,
+        "mode_verbatim",
+        "Verbatim Mode",
+        true,
+        cfg.transcription_mode == TranscriptionMode::Verbatim,
+        None::<&str>,
+    )
+    .map_err(|e| e.to_string())?;
+    let mode_submenu = Submenu::with_items(
+        app,
+        "Mode",
+        true,
+        &[&mode_smart_item, &mode_verbatim_item],
+    )
+    .map_err(|e| e.to_string())?;
+
+    let autostart_item = CheckMenuItem::with_id(
+        app,
+        "autostart_toggle",
+        "Launch at Startup",
+        true,
+        cfg.launch_at_startup,
+        None::<&str>,
+    )
+    .map_err(|e| e.to_string())?;
+    let sep = PredefinedMenuItem::separator(app).map_err(|e| e.to_string())?;
+    let quit_item =
+        MenuItem::with_id(app, "quit", "Quit Justsay", true, None::<&str>).map_err(|e| e.to_string())?;
+
+    let menu = Menu::with_items(
+        app,
+        &[
+            &dictate_item,
+            &open_studio_item,
+            &mode_submenu,
+            &autostart_item,
+            &sep,
+            &quit_item,
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+
+    let idle_icon = Image::from_bytes(TRAY_IDLE_PNG).map_err(|e| e.to_string())?;
+
+    let tray = TrayIconBuilder::with_id("kotha-tray")
+        .icon(idle_icon)
+        .tooltip("Justsay by Sakib — Voice Dictation")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                window_ctrl::show_and_focus_studio(tray.app_handle());
+            }
+        })
+        .on_menu_event(|app_handle, event| match event.id().as_ref() {
+            "dictate_toggle" => {
+                let handle = app_handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    hotkey_toggle_dictation(handle).await;
+                });
+            }
+            "open_studio" => {
+                window_ctrl::show_and_focus_studio(app_handle);
+            }
+            "mode_smart" => {
+                let st = app_handle.state::<AppState>();
+                let mut cfg = st.current_config();
+                cfg.transcription_mode = TranscriptionMode::Smart;
+                let _ = apply_config_update(app_handle, &st, cfg);
+            }
+            "mode_verbatim" => {
+                let st = app_handle.state::<AppState>();
+                let mut cfg = st.current_config();
+                cfg.transcription_mode = TranscriptionMode::Verbatim;
+                let _ = apply_config_update(app_handle, &st, cfg);
+            }
+            "autostart_toggle" => {
+                let st = app_handle.state::<AppState>();
+                let mut cfg = st.current_config();
+                cfg.launch_at_startup = !cfg.launch_at_startup;
+                let _ = apply_config_update(app_handle, &st, cfg);
+            }
+            "quit" => {
+                let handle = app_handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    let st = handle.state::<AppState>();
+                    let _ = cancel_dictation_internal(&handle, &st).await;
+                    handle.exit(0);
+                });
+            }
+            _ => {}
+        })
+        .build(app)
+        .map_err(|e| e.to_string())?;
+
+    let state = app.state::<AppState>();
+    if let Ok(mut guard) = state.tray_handles.lock() {
+        *guard = Some(TrayHandles {
+            tray,
+            dictate_item,
+            mode_smart_item,
+            mode_verbatim_item,
+            autostart_item,
+        });
+    }
+    Ok(())
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let app_state = AppState::initialize().expect("Failed to initialize Justsay state");
+    let autostart_arg = std::env::args().any(|a| a == "--autostart");
+
+    tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            window_ctrl::show_and_focus_studio(app);
+        }))
+        .plugin(tauri_plugin_autostart::init(
+            MacosLauncher::LaunchAgent,
+            Some(vec!["--autostart"]),
+        ))
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .manage(app_state)
+        .manage(HotkeyController::default())
+        .on_window_event(|window, event| {
+            if window.label() == "studio" {
+                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
+        })
+        .setup(move |app| {
+            let handle = app.handle();
+            let state = handle.state::<AppState>();
+            let cfg = state.current_config();
+
+            // Enable OS autostart on first run when config.launch_at_startup == true
+            if state.is_first_run && cfg.launch_at_startup {
+                if let Ok(false) = handle.autolaunch().is_enabled() {
+                    let _ = handle.autolaunch().enable();
+                }
+            }
+
+            window_ctrl::configure_overlay_window(handle);
+
+            if let Err(e) = setup_tray(handle, &cfg) {
+                tracing::warn!("System tray unavailable in current session: {e}");
+            }
+
+            if let Err(e) = hotkey::sync_shortcuts(handle, &cfg) {
+                tracing::warn!("Global shortcut setup warning: {e}");
+            }
+
+            spawn_hydrogen_vocab_scheduler(handle.clone());
+
+            if cfg.keep_idle_pill_docked {
+                window_ctrl::show_overlay_without_focus(handle, cfg.pill_position);
+            }
+
+            if autostart_arg {
+                if let Some(studio) = handle.get_webview_window("studio") {
+                    let _ = studio.hide();
+                }
+            }
+
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_app_snapshot,
+            start_dictation,
+            stop_dictation,
+            cancel_dictation,
+            simulate_hud_state,
+            show_studio_window,
+            hide_overlay_window,
+            set_overlay_visible,
+            save_config,
+            set_api_key,
+            clear_api_key,
+            set_rotation_strategy,
+            test_api_key_slot,
+            test_all_api_keys,
+            list_vault_entries,
+            get_vault_audio_base64,
+            get_app_icons_map,
+            retranscribe_vault_entry,
+            delete_vault_entry,
+            list_microphones,
+            export_portable_config,
+            import_portable_config,
+            copy_to_clipboard,
+            set_hotkeys_suspended,
+            toggle_dictation,
+            set_overlay_hit_rect,
+            get_hydrogen_status,
+            run_hydrogen_vocab_sync_now,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running Justsay desktop application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hud_status_parses_all_variants_case_insensitively() {
+        assert_eq!(HudStatus::from_input("idle").unwrap(), HudStatus::Idle);
+        assert_eq!(
+            HudStatus::from_input("connecting").unwrap(),
+            HudStatus::Connecting
+        );
+        assert_eq!(
+            HudStatus::from_input("Listening").unwrap(),
+            HudStatus::Listening
+        );
+        assert_eq!(
+            HudStatus::from_input("recovering").unwrap(),
+            HudStatus::Recovering
+        );
+        assert_eq!(
+            HudStatus::from_input("processing").unwrap(),
+            HudStatus::Processing
+        );
+        assert_eq!(
+            HudStatus::from_input("inserted").unwrap(),
+            HudStatus::Inserted
+        );
+        assert_eq!(
+            HudStatus::from_input("copied_fallback").unwrap(),
+            HudStatus::CopiedFallback
+        );
+        assert_eq!(
+            HudStatus::from_input("copiedFallback").unwrap(),
+            HudStatus::CopiedFallback
+        );
+        assert_eq!(HudStatus::from_input("error").unwrap(), HudStatus::Error);
+        assert!(HudStatus::from_input("bogus").is_err());
+    }
+}

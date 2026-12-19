@@ -1,0 +1,33 @@
+# Build artifacts
+target/
+**/target/
+node_modules/
+**/node_modules/
+apps/desktop/dist/
+outputs/
+*.exe
+*.msi
+*.dmg
+*.AppImage
+*.apk
+*.aab
+
+# Android Gradle cache
+apps/android/.gradle/
+apps/android/build/
+apps/android/*/build/
+apps/android/local.properties
+
+# Local configs, secrets & runtime data
+.env
+.env.*
+keys.json
+config.json
+vault/
+*.log
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
