@@ -2,6 +2,9 @@
 
 Real-time multilingual voice dictation for Windows & desktop — inspired by Wispr Flow, powered by **Gemini Live** (`Gemini Transcribe Live`) with your own Google AI Studio API keys. No subscription required.
 
+- **Website & Downloads:** [justsay.sakibulhasan.bd](https://justsay.sakibulhasan.bd)
+- **Feedback & Bug Reports:** [Open an Issue](https://github.com/toolatebysakib/Justsay/issues)
+
 ## Highlights
 
 - **Real-Time Dictation (No Offline Bloat):** Uses Gemini Live streaming directly for fast, accurate **Smart** formatting or **Verbatim** transcription.
@@ -59,6 +62,7 @@ pnpm --dir apps/desktop tauri build --runner cargo-xwin --target x86_64-pc-windo
 | `apps/desktop/src/` | React + TypeScript Studio UI & floating Liquid Glass pill overlay |
 | `apps/desktop/src-tauri/` | Tauri 2 host, Win32 global hotkeys, direct text injection, real app icon extractor, embedded SFX |
 | `apps/android/` | Fresh **Justsay Floating Ball** Android app (hold-to-talk overlay + Accessibility auto-paste) |
+| `apps/website/` | Minimal landing page deployed at [justsay.sakibulhasan.bd](https://justsay.sakibulhasan.bd) |
 
 ## Contributing
 
