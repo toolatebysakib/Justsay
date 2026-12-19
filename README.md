@@ -58,7 +58,7 @@ pnpm --dir apps/desktop tauri build --runner cargo-xwin --target x86_64-pc-windo
 | `crates/core/` | Shared Rust engine: config, key pool, Audio Vault, Gemini Live client, auto-learn vocabulary |
 | `apps/desktop/src/` | React + TypeScript Studio UI & floating Liquid Glass pill overlay |
 | `apps/desktop/src-tauri/` | Tauri 2 host, Win32 global hotkeys, direct text injection, real app icon extractor, embedded SFX |
-| `apps/android/` | Companion Android IME module |
+| `apps/android/` | Fresh **Justsay Floating Ball** Android app (hold-to-talk overlay + Accessibility auto-paste) |
 
 ## Contributing
 

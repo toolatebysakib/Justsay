@@ -1,12 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">Kotha Keyboard</string>
-    <string name="ime_name">Kotha Keyboard (Avro &amp; Gemini)</string>
-    <string name="subtype_en_us">English (US)</string>
-    <string name="subtype_bn_bd">Bangla (Avro Phonetic)</string>
-
-    <string name="nav_setup">Setup</string>
-    <string name="nav_keys">API Keys</string>
-    <string name="nav_vault">Vault</string>
-    <string name="nav_settings">Settings</string>
+    <string name="app_name">Justsay</string>
+    <string name="app_byline">by Sakib</string>
+    <string name="accessibility_label">Justsay Auto-Paste</string>
+    <string name="accessibility_description">Lets the Justsay floating ball paste your dictated text into the active text box.</string>
+    <string name="notif_channel_name">Justsay Floating Ball</string>
+    <string name="notif_title">Justsay is ready</string>
+    <string name="notif_text">Hold the floating ball to dictate.</string>
 </resources>

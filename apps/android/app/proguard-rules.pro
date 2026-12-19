@@ -1,4 +1,3 @@
-# Keep Kotha Keyboard classes & OkHttp cleanly
--keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod
+# Keep okhttp & coroutines clean if R8 is enabled later
 -dontwarn okhttp3.**
 -dontwarn okio.**
