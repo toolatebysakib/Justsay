@@ -4,7 +4,6 @@ const R2_BASE = "https://pub-b4dcd918284748bf8a7d4114819cbf00.r2.dev";
 const DOWNLOAD_URLS = {
   "win-setup": `${R2_BASE}/Justsay_2.4.0_x64-setup.exe`,
   "win-portable": `${R2_BASE}/Justsay-v2.4.0-Portable-x64.exe`,
-  "android-apk": `${R2_BASE}/Justsay-v2.4.0-Android-debug.apk`,
 };
 
 document.querySelectorAll("[data-dl]").forEach((el) => {

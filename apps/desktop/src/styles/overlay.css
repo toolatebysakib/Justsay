@@ -203,68 +203,71 @@ body,
   padding: 0 14px;
 }
 
-/* Clean Minimal Style Tints — NO colored outer glows */
+/* Ultra-Minimal Apple-Style Liquid Glass Tints — clear glass film, NO opaque mud, NO outer glow */
 .hud-pill.style-liquid_minimal {
-  background: linear-gradient(180deg, rgba(24, 26, 32, 0.92), rgba(14, 15, 20, 0.96));
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.24), rgba(18, 22, 32, 0.22));
+  border-color: rgba(15, 23, 42, 0.24);
 }
 
 .hud-pill.style-aura_ribbon {
-  background: linear-gradient(135deg, rgba(44, 22, 26, 0.92), rgba(20, 16, 22, 0.96));
-  border-color: rgba(255, 130, 102, 0.34);
+  background: linear-gradient(135deg, rgba(244, 63, 94, 0.22), rgba(251, 146, 60, 0.16));
+  border-color: rgba(244, 63, 94, 0.36);
 }
 
 .hud-pill.style-compact_pulse {
-  background: linear-gradient(180deg, rgba(26, 20, 24, 0.94), rgba(14, 14, 18, 0.96));
-  border-color: rgba(251, 113, 133, 0.3);
+  background: linear-gradient(180deg, rgba(251, 113, 133, 0.22), rgba(24, 16, 22, 0.24));
+  border-color: rgba(251, 113, 133, 0.34);
 }
 
 .hud-pill.style-prism_wave {
-  background: linear-gradient(130deg, rgba(18, 42, 64, 0.92), rgba(46, 22, 74, 0.94));
-  border-color: rgba(192, 132, 252, 0.38);
+  background: linear-gradient(130deg, rgba(56, 189, 248, 0.2), rgba(168, 85, 247, 0.18));
+  border-color: rgba(168, 85, 247, 0.36);
 }
 
 .hud-pill.style-orbital_dots {
-  background: linear-gradient(145deg, rgba(16, 30, 50, 0.92), rgba(12, 18, 30, 0.96));
+  background: linear-gradient(145deg, rgba(125, 211, 252, 0.2), rgba(14, 30, 54, 0.22));
   border-color: rgba(125, 211, 252, 0.36);
 }
 
 .hud-pill.style-mercury_drop {
-  background: linear-gradient(160deg, rgba(52, 58, 68, 0.9), rgba(24, 28, 36, 0.95));
-  border-color: rgba(226, 232, 240, 0.42);
+  background: linear-gradient(160deg, rgba(226, 232, 240, 0.3), rgba(52, 58, 68, 0.22));
+  border-color: rgba(226, 232, 240, 0.44);
 }
 
 .hud-pill.style-aurora_veil {
-  background: linear-gradient(130deg, rgba(10, 44, 40, 0.92), rgba(18, 30, 56, 0.94));
-  border-color: rgba(52, 211, 153, 0.36);
+  background: linear-gradient(130deg, rgba(16, 185, 129, 0.2), rgba(14, 165, 233, 0.18));
+  border-color: rgba(16, 185, 129, 0.36);
 }
 
 .hud-pill.style-pulse_ring {
-  background: linear-gradient(145deg, rgba(16, 28, 48, 0.92), rgba(12, 16, 28, 0.96));
-  border-color: rgba(96, 165, 250, 0.34);
+  background: linear-gradient(145deg, rgba(96, 165, 250, 0.2), rgba(16, 28, 48, 0.24));
+  border-color: rgba(96, 165, 250, 0.36);
 }
 
 .hud-pill.style-zen_line {
-  background: linear-gradient(180deg, rgba(22, 24, 28, 0.88), rgba(14, 15, 20, 0.94));
-  border-color: rgba(255, 255, 255, 0.28);
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.18), rgba(14, 15, 20, 0.18));
+  border-color: rgba(255, 255, 255, 0.32);
 }
 
 .hud-pill.style-velvet_bars {
-  background: linear-gradient(135deg, rgba(52, 22, 42, 0.92), rgba(26, 16, 34, 0.96));
-  border-color: rgba(244, 114, 182, 0.34);
+  background: linear-gradient(135deg, rgba(244, 114, 182, 0.22), rgba(52, 22, 42, 0.22));
+  border-color: rgba(244, 114, 182, 0.36);
 }
 
 .hud-pill.style-ember_spark {
-  background: linear-gradient(135deg, rgba(52, 24, 14, 0.94), rgba(26, 14, 12, 0.96));
+  background: linear-gradient(135deg, rgba(249, 115, 22, 0.22), rgba(234, 179, 8, 0.16));
   border-color: rgba(251, 146, 60, 0.38);
 }
 
 .hud-pill.style-crystal_eq {
   color: #0f172a;
-  background: linear-gradient(180deg, rgba(255, 255, 255, 0.94), rgba(235, 240, 246, 0.92));
-  border-color: rgba(15, 23, 42, 0.14);
+  background: linear-gradient(165deg, rgba(255, 255, 255, 0.52), rgba(226, 232, 240, 0.32));
+  border-color: rgba(148, 163, 184, 0.48);
   box-shadow:
-    0 2px 6px rgba(15, 23, 42, 0.1),
-    inset 0 1px 0 rgba(255, 255, 255, 0.95);
+    inset 0 1.5px 1px rgba(255, 255, 255, 0.92),
+    inset 0 -1px 1px rgba(15, 23, 42, 0.08),
+    inset 0 0 10px rgba(255, 255, 255, 0.45),
+    0 1px 3px rgba(15, 23, 42, 0.12);
 }
 
 /* Minimal Breathing Idle Bar */

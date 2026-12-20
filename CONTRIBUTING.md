@@ -5,10 +5,10 @@ Thank you for contributing to **Justsay** (`by Sakib`)! Contributions, bug repor
 ## Project Structure
 
 - `crates/core/` — Shared Rust core (`config`, `keys`, `vault`, `live` client, `hydrogen` auto-learn vocabulary).
-- `apps/desktop/` — Tauri 2 + React + TypeScript desktop app (Windows / macOS / Linux).
-  - `src/` — Studio UI & minimal floating HUD pill overlay.
+- `apps/desktop/` — Tauri 2 + React + TypeScript desktop app (Windows).
+  - `src/` — Studio UI & minimal Liquid Glass floating HUD pill overlay.
   - `src-tauri/` — Rust backend, Win32 global hotkeys, direct text injection, audio capture, real app icons, and embedded sound cues.
-- `apps/android/` — Companion Android IME module.
+- `apps/website/` — Minimal static landing page at `justsay.sakibulhasan.bd`.
 
 ## Development Setup
 
