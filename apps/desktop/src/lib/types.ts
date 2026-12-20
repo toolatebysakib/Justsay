@@ -107,6 +107,10 @@ export interface AppConfig {
   theme: AppTheme;
   banglaPhoneticEnabled: boolean;
   hydrogenVocab: HydrogenVocabConfig;
+  vaultDir?: string | null;
+  translateShortcut?: string;
+  translateTargetLanguage?: string;
+  hasSeenOnboarding?: boolean;
 }
 
 export interface PortableConfigBundle {

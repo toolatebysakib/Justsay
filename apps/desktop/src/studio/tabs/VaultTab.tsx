@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   Copy,
+  FolderOpen,
   Pause,
   Play,
   RefreshCw,
@@ -16,6 +17,7 @@ import {
   getAppIconsMap,
   getVaultAudioBase64,
   retranscribeVaultEntry,
+  revealVaultEntryInExplorer,
 } from '../../lib/tauri';
 import type { VaultEntry } from '../../lib/types';
 
@@ -494,6 +496,16 @@ export function VaultTab({ vault, onVaultChange, onToast }: VaultTabProps) {
                       ) : (
                         <Copy size={14} strokeWidth={1.85} />
                       )}
+                    </button>
+
+                    <button
+                      type="button"
+                      className="btn btn-icon"
+                      onClick={() => void revealVaultEntryInExplorer(entry.id)}
+                      title="Show in Explorer"
+                      aria-label="Show in Explorer"
+                    >
+                      <FolderOpen size={14} strokeWidth={1.85} />
                     </button>
 
                     <button

@@ -349,7 +349,7 @@ impl ApiKeyPool {
                 s.health = KeyHealth::Invalid;
                 s.cooldown_until = None;
             }
-            KeyFailureKind::RateLimited | KeyFailureKind::Transient => {
+            KeyFailureKind::RateLimited => {
                 let backoff_secs = match s.consecutive_failures {
                     1 => 30,
                     2 => 120,
@@ -357,6 +357,14 @@ impl ApiKeyPool {
                 };
                 s.health = KeyHealth::Cooldown;
                 s.cooldown_until = Some(now + Duration::seconds(backoff_secs));
+            }
+            KeyFailureKind::Transient => {
+                // Single transient WebSocket drops / "sending after closing" errors
+                // must NOT turn healthy keys red in the UI.
+                if s.consecutive_failures >= 3 {
+                    s.health = KeyHealth::Cooldown;
+                    s.cooldown_until = Some(now + Duration::seconds(15));
+                }
             }
         }
     }

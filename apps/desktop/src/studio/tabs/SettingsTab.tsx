@@ -5,7 +5,9 @@ import {
   Code2,
   Download,
   ExternalLink,
+  FolderOpen,
   Globe,
+  Languages,
   Mail,
   Mic,
   Radio,
@@ -17,9 +19,11 @@ import {
 import { HudDesignPicker } from '../../components/HudDesignPicker';
 import {
   exportPortableConfig,
+  getVaultFolderPath,
   importPortableConfig,
   listMicrophones,
   normalizeConfig,
+  openVaultFolder,
   setHotkeysSuspended,
 } from '../../lib/tauri';
 import type {
@@ -466,6 +470,85 @@ export function SettingsTab({
                 <RefreshCw size={13} className={refreshingMics ? 'spin' : ''} />
               </button>
             </div>
+          </div>
+        </div>
+      </section>
+
+      {/* Live Translate Hotkey & Target Language */}
+      <section className="card card-compact">
+        <div className="setting-grid">
+          <div className="field">
+            <span className="field-label" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+              <Languages size={13} />
+              Translate Hotkey
+            </span>
+            <select
+              className="select"
+              value={config.translateShortcut ?? 'Shift+Right Alt'}
+              aria-label="Translate hotkey preset"
+              onChange={(e) =>
+                void onUpdateConfig({
+                  ...config,
+                  translateShortcut: e.target.value,
+                })
+              }
+            >
+              <option value="Shift+Right Alt">Shift + Right Alt</option>
+              <option value="Win+Right Alt">Win + Right Alt</option>
+              <option value="Ctrl+Shift+Alt">Ctrl + Shift + Alt</option>
+              <option value="Right Shift+Right Alt">Right Shift + Right Alt</option>
+            </select>
+          </div>
+
+          <div className="field">
+            <span className="field-label">Translate To</span>
+            <select
+              className="select"
+              value={config.translateTargetLanguage ?? 'English'}
+              aria-label="Translate target language"
+              onChange={(e) =>
+                void onUpdateConfig({
+                  ...config,
+                  translateTargetLanguage: e.target.value,
+                })
+              }
+            >
+              <option value="English">English</option>
+              <option value="Bangla">Bangla</option>
+              <option value="Hindi">Hindi</option>
+              <option value="Urdu">Urdu</option>
+              <option value="Arabic">Arabic</option>
+              <option value="Spanish">Spanish</option>
+              <option value="French">French</option>
+              <option value="German">German</option>
+              <option value="Japanese">Japanese</option>
+              <option value="Chinese">Chinese</option>
+            </select>
+          </div>
+        </div>
+      </section>
+
+      {/* Audio Vault Storage Folder */}
+      <section className="card card-compact">
+        <div className="switch-row" style={{ marginBottom: 0 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 9 }}>
+            <FolderOpen size={14} color="var(--ink-secondary)" />
+            <span className="switch-label">Audio Vault Folder</span>
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => {
+                void getVaultFolderPath().then((p) => {
+                  onToast(p);
+                });
+                void openVaultFolder();
+              }}
+            >
+              <FolderOpen size={13} />
+              Open Folder
+            </button>
           </div>
         </div>
       </section>

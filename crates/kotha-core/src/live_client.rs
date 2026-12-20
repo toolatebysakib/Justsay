@@ -975,8 +975,57 @@ pub async fn transcribe_saved_wav(
     .await
 }
 
+/// Maximum audio duration streamed over a single replay WebSocket connection (45 seconds).
+/// Splitting longer recordings (e.g. 6-minute WhatsApp voice notes) guarantees Gemini Live
+/// never hits mid-stream close / "Sending after closing is not allowed" errors.
+const MAX_REPLAY_SEGMENT_BYTES: usize = 45 * (TARGET_SAMPLE_RATE_HZ as usize) * 2; // 1,440,000 bytes
+const MIN_REPLAY_SEGMENT_BYTES: usize = 30 * (TARGET_SAMPLE_RATE_HZ as usize) * 2; // 960,000 bytes
+
+/// Splits a 16kHz mono PCM16LE buffer into <=45s segments snapped to the quietest 100ms window
+/// in the tail of each segment so words are never clipped mid-syllable.
+pub fn split_pcm16_into_segments(pcm16le: &[u8]) -> Vec<&[u8]> {
+    if pcm16le.len() <= MAX_REPLAY_SEGMENT_BYTES {
+        return vec![pcm16le];
+    }
+
+    let mut segments = Vec::new();
+    let mut start = 0usize;
+    let align = |n: usize| (n / 2) * 2;
+
+    while start < pcm16le.len() {
+        let remaining = pcm16le.len() - start;
+        if remaining <= MAX_REPLAY_SEGMENT_BYTES {
+            segments.push(&pcm16le[start..]);
+            break;
+        }
+
+        let search_lo = align(start + MIN_REPLAY_SEGMENT_BYTES);
+        let search_hi = align(start + MAX_REPLAY_SEGMENT_BYTES);
+        let mut best_split = search_hi;
+        let mut best_rms = f32::MAX;
+
+        let mut pos = search_lo;
+        while pos + TARGET_CHUNK_BYTES <= search_hi {
+            let rms = compute_pcm16_rms_dbfs(&pcm16le[pos..pos + TARGET_CHUNK_BYTES]);
+            if rms < best_rms {
+                best_rms = rms;
+                best_split = align(pos + TARGET_CHUNK_BYTES / 2);
+            }
+            pos += TARGET_CHUNK_BYTES;
+        }
+
+        if best_split <= start {
+            best_split = search_hi;
+        }
+        segments.push(&pcm16le[start..best_split]);
+        start = best_split;
+    }
+
+    segments
+}
+
 /// Stream a complete 16kHz PCM16LE mono buffer to `gemini-transcribe-live-1` with automatic
-/// 5-key failover and clean finalization.
+/// segmentation for long audio (>45s), 5-key failover, and clean finalization.
 pub async fn transcribe_pcm16_with_failover(
     key_pool: &Arc<Mutex<ApiKeyPool>>,
     key_pool_path: Option<&Path>,
@@ -985,53 +1034,92 @@ pub async fn transcribe_pcm16_with_failover(
     initial_excluded: &HashSet<usize>,
     event_tx: &Option<mpsc::UnboundedSender<LiveSessionEvent>>,
 ) -> Result<ReplayResult> {
-    let mut tried = initial_excluded.clone();
-    let mut last_err: Option<KothaError> = None;
+    let segments = split_pcm16_into_segments(pcm16le);
+    let mut combined_parts: Vec<String> = Vec::with_capacity(segments.len());
+    let mut detected_lang: Option<String> = None;
+    let mut last_slot: usize = 1;
+    let mut total_latency_ms: u64 = 0;
 
-    for attempt_idx in 0..5 {
-        let (slot, api_key) = {
-            let mut pool = key_pool
-                .lock()
-                .map_err(|_| KothaError::Config("Key pool lock poisoned".into()))?;
-            match pool.select_next(&tried, Utc::now()) {
-                Ok(pair) => pair,
-                Err(e) => {
-                    if attempt_idx == 0 {
-                        return Err(e);
+    for (seg_idx, segment) in segments.iter().enumerate() {
+        let mut tried = initial_excluded.clone();
+        let mut last_err: Option<KothaError> = None;
+        let mut seg_ok = false;
+
+        for attempt_idx in 0..5 {
+            let (slot, api_key) = {
+                let mut pool = key_pool
+                    .lock()
+                    .map_err(|_| KothaError::Config("Key pool lock poisoned".into()))?;
+                match pool.select_next(&tried, Utc::now()) {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        if attempt_idx == 0 {
+                            return Err(e);
+                        }
+                        break;
                     }
+                }
+            };
+            tried.insert(slot);
+
+            emit_event(
+                event_tx,
+                LiveSessionEvent::Connecting {
+                    slot,
+                    attempt: (attempt_idx + 1) as u32,
+                    reconnecting: attempt_idx > 0 || seg_idx > 0,
+                },
+            );
+
+            match transcribe_pcm16_single_key(slot, &api_key, segment, setup, event_tx).await {
+                Ok((transcript, lang, latency_ms)) => {
+                    record_pool_success(key_pool, key_pool_path, slot, latency_ms);
+                    let trimmed = transcript.trim().to_string();
+                    if !trimmed.is_empty() {
+                        combined_parts.push(trimmed);
+                    }
+                    if detected_lang.is_none() && lang.is_some() {
+                        detected_lang = lang;
+                    }
+                    last_slot = slot;
+                    total_latency_ms += latency_ms;
+                    seg_ok = true;
                     break;
                 }
+                Err((kind, err)) => {
+                    // Only penalize key health for real auth/quota errors, never transient WS closes
+                    if kind != KeyFailureKind::Transient {
+                        record_pool_failure(key_pool, key_pool_path, slot, kind, err.to_string());
+                    }
+                    last_err = Some(err);
+                }
             }
-        };
-        tried.insert(slot);
+        }
 
-        emit_event(
-            event_tx,
-            LiveSessionEvent::Connecting {
-                slot,
-                attempt: (attempt_idx + 1) as u32,
-                reconnecting: attempt_idx > 0,
-            },
-        );
-
-        match transcribe_pcm16_single_key(slot, &api_key, pcm16le, setup, event_tx).await {
-            Ok((transcript, detected_language, latency_ms)) => {
-                record_pool_success(key_pool, key_pool_path, slot, latency_ms);
-                return Ok(ReplayResult {
-                    transcript,
-                    detected_language,
-                    api_key_slot: slot,
-                    latency_ms,
-                });
+        if !seg_ok {
+            if !combined_parts.is_empty() {
+                emit_event(
+                    event_tx,
+                    LiveSessionEvent::Warning {
+                        message: format!(
+                            "Segment {} of {} failed; keeping partial transcript.",
+                            seg_idx + 1,
+                            segments.len()
+                        ),
+                    },
+                );
+                break;
             }
-            Err((kind, err)) => {
-                record_pool_failure(key_pool, key_pool_path, slot, kind, err.to_string());
-                last_err = Some(err);
-            }
+            return Err(last_err.unwrap_or_else(|| KothaError::AllKeysExhausted("No usable API keys".into())));
         }
     }
 
-    Err(last_err.unwrap_or_else(|| KothaError::AllKeysExhausted("No usable API keys".into())))
+    Ok(ReplayResult {
+        transcript: combined_parts.join(" "),
+        detected_language: detected_lang,
+        api_key_slot: last_slot,
+        latency_ms: total_latency_ms,
+    })
 }
 
 async fn transcribe_pcm16_single_key(
@@ -1108,56 +1196,88 @@ async fn transcribe_pcm16_single_key(
 
     let mut assembler = TranscriptAssembler::new(setup.mode);
 
-    // Stream 100ms chunks paced smoothly (15ms per 100ms chunk => ~6.6x real-time without socket overwhelm)
+    // Stream 100ms chunks paced smoothly; stop immediately if server closes early
+    let mut server_closed = false;
     for chunk in pcm16le.chunks(TARGET_CHUNK_BYTES) {
+        if server_closed {
+            break;
+        }
         let msg = serde_json::to_string(&build_audio_chunk_message(chunk, TARGET_SAMPLE_RATE_HZ))
             .unwrap_or_default();
-        ws.send(Message::Text(msg.into()))
-            .await
-            .map_err(|e| (KeyFailureKind::Transient, KothaError::WebSocket(e.to_string())))?;
+        if let Err(e) = ws.send(Message::Text(msg.into())).await {
+            let err_str = e.to_string();
+            if err_str.to_lowercase().contains("closing")
+                || err_str.to_lowercase().contains("closed")
+                || !assembler.full_final_text().is_empty()
+            {
+                server_closed = true;
+                break;
+            }
+            return Err((classify_error_text(&err_str), KothaError::WebSocket(err_str)));
+        }
 
         // Drain any inbound server updates non-blockingly between chunks
-        while let Ok(Some(Ok(in_msg))) =
+        while let Ok(item) =
             tokio::time::timeout(Duration::from_millis(12), ws.next()).await
         {
-            if let Some(txt) = ws_message_as_text(in_msg) {
-                if let Ok(parsed) = serde_json::from_str::<ServerMessage>(&txt) {
-                    if let Some(err) = &parsed.error {
-                        let m = err.message.clone().unwrap_or_else(|| "API error".into());
-                        return Err((classify_error_text(&m), KothaError::Protocol(m)));
+            match item {
+                Some(Ok(Message::Close(_))) | None => {
+                    server_closed = true;
+                    break;
+                }
+                Some(Ok(in_msg)) => {
+                    if let Some(txt) = ws_message_as_text(in_msg) {
+                        if let Ok(parsed) = serde_json::from_str::<ServerMessage>(&txt) {
+                            if let Some(err) = &parsed.error {
+                                let m = err.message.clone().unwrap_or_else(|| "API error".into());
+                                return Err((classify_error_text(&m), KothaError::Protocol(m)));
+                            }
+                            let u = assembler.apply_server_message(&parsed);
+                            if !u.interim_text.is_empty() {
+                                emit_event(
+                                    event_tx,
+                                    LiveSessionEvent::InterimTranscript {
+                                        text: u.interim_text,
+                                        detected_language: u.detected_language.clone(),
+                                    },
+                                );
+                            }
+                            if u.finalized_this_event {
+                                emit_event(
+                                    event_tx,
+                                    LiveSessionEvent::FinalTranscript {
+                                        text: u.full_final_text,
+                                        detected_language: u.detected_language,
+                                    },
+                                );
+                            }
+                        }
                     }
-                    let u = assembler.apply_server_message(&parsed);
-                    if !u.interim_text.is_empty() {
-                        emit_event(
-                            event_tx,
-                            LiveSessionEvent::InterimTranscript {
-                                text: u.interim_text,
-                                detected_language: u.detected_language.clone(),
-                            },
-                        );
-                    }
-                    if u.finalized_this_event {
-                        emit_event(
-                            event_tx,
-                            LiveSessionEvent::FinalTranscript {
-                                text: u.full_final_text,
-                                detected_language: u.detected_language,
-                            },
-                        );
-                    }
+                }
+                Some(Err(_)) => {
+                    server_closed = true;
+                    break;
                 }
             }
         }
     }
 
-    let end_msg = match setup.vad_mode {
-        VadMode::Manual => serde_json::to_string(&build_activity_end_message()),
-        VadMode::Auto => serde_json::to_string(&build_audio_stream_end_message()),
+    if !server_closed {
+        let end_msg = match setup.vad_mode {
+            VadMode::Manual => serde_json::to_string(&build_activity_end_message()),
+            VadMode::Auto => serde_json::to_string(&build_audio_stream_end_message()),
+        }
+        .unwrap_or_default();
+        if let Err(e) = ws.send(Message::Text(end_msg.into())).await {
+            let err_str = e.to_string();
+            if !err_str.to_lowercase().contains("closing")
+                && !err_str.to_lowercase().contains("closed")
+                && assembler.full_final_text().is_empty()
+            {
+                return Err((classify_error_text(&err_str), KothaError::WebSocket(err_str)));
+            }
+        }
     }
-    .unwrap_or_default();
-    ws.send(Message::Text(end_msg.into()))
-        .await
-        .map_err(|e| (KeyFailureKind::Transient, KothaError::WebSocket(e.to_string())))?;
 
     let rms = compute_pcm16_rms_dbfs(pcm16le);
     let wait_deadline = Instant::now() + Duration::from_secs(10);
@@ -1413,3 +1533,149 @@ fn summarize_api_error(body: &str) -> String {
     }
     body.chars().take(180).collect()
 }
+
+/// Free-tier fast translation fallback models ordered by quality & latency.
+const TRANSLATE_FALLBACK_MODELS: &[&str] = &[
+    "gemini-2.5-flash",
+    "gemini-2.0-flash",
+    "gemini-2.0-flash-lite",
+];
+
+/// Translates transcribed multilingual speech (Bangla, Hindi, Urdu, English, mixed)
+/// into the user's chosen target language using free-tier Gemini Flash REST with
+/// automatic model fallback and 5-key failover.
+pub async fn translate_text_with_failover(
+    key_pool: &Arc<Mutex<ApiKeyPool>>,
+    key_pool_path: Option<&Path>,
+    text: &str,
+    target_language: &str,
+) -> Result<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    let target = target_language.trim();
+    let target = if target.is_empty() { "English" } else { target };
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(12))
+        .build()
+        .map_err(|e| KothaError::Protocol(format!("HTTP client error: {e}")))?;
+
+    let prompt = format!(
+        "Translate the following spoken text into {target}. \
+It may mix Bangla, English, Hindi, Urdu, or other languages. \
+Preserve meaning and natural tone. Output ONLY the final translated text with no quotes, explanations, or markdown.\n\n{trimmed}"
+    );
+
+    let payload = serde_json::json!({
+        "contents": [{
+            "parts": [{ "text": prompt }]
+        }],
+        "generationConfig": {
+            "temperature": 0.1,
+        }
+    });
+
+    let mut tried = HashSet::new();
+    let mut last_err: Option<KothaError> = None;
+
+    for _ in 0..5 {
+        let (slot, api_key) = {
+            let mut pool = key_pool
+                .lock()
+                .map_err(|_| KothaError::Config("Key pool lock poisoned".into()))?;
+            match pool.select_next(&tried, Utc::now()) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    if last_err.is_none() {
+                        last_err = Some(e);
+                    }
+                    break;
+                }
+            }
+        };
+        tried.insert(slot);
+
+        let mut auth_failed = false;
+        for model in TRANSLATE_FALLBACK_MODELS {
+            let url = format!(
+                "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={}",
+                urlencoding::encode(api_key.trim())
+            );
+            let t0 = Instant::now();
+            match client.post(&url).json(&payload).send().await {
+                Ok(resp) => {
+                    let status = resp.status();
+                    let body = resp.text().await.unwrap_or_default();
+                    if status.is_success() {
+                        if let Ok(json) = serde_json::from_str::<serde_json::Value>(&body) {
+                            let translated = json
+                                .pointer("/candidates/0/content/parts")
+                                .and_then(|p| p.as_array())
+                                .map(|parts| {
+                                    parts
+                                        .iter()
+                                        .filter(|p| !p.get("thought").and_then(|t| t.as_bool()).unwrap_or(false))
+                                        .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
+                                        .collect::<Vec<_>>()
+                                        .join("")
+                                })
+                                .unwrap_or_default()
+                                .trim()
+                                .to_string();
+                            if !translated.is_empty() {
+                                record_pool_success(key_pool, key_pool_path, slot, t0.elapsed().as_millis() as u64);
+                                return Ok(translated);
+                            }
+                        }
+                    } else {
+                        let kind = classify_http_status(status.as_u16(), &body);
+                        let msg = summarize_api_error(&body);
+                        if kind == KeyFailureKind::InvalidAuth {
+                            record_pool_failure(key_pool, key_pool_path, slot, kind, msg.clone());
+                            last_err = Some(KothaError::Protocol(msg));
+                            auth_failed = true;
+                            break;
+                        }
+                        if kind == KeyFailureKind::RateLimited {
+                            last_err = Some(KothaError::Protocol(msg));
+                            continue;
+                        }
+                        last_err = Some(KothaError::Protocol(format!("HTTP {}: {msg}", status.as_u16())));
+                    }
+                }
+                Err(e) => {
+                    last_err = Some(KothaError::Protocol(e.to_string()));
+                }
+            }
+        }
+
+        if auth_failed {
+            continue;
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| KothaError::Protocol("Translation failed across all fallback models.".into())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_pcm16_segments_handles_6_minute_audio() {
+        // 6 minutes of 16kHz mono PCM16LE = 11,520,000 bytes
+        let total = 360 * TARGET_SAMPLE_RATE_HZ as usize * 2;
+        let pcm = vec![0u8; total];
+        let segs = split_pcm16_into_segments(&pcm);
+        assert!(segs.len() >= 8, "6m audio should split into >=8 safe <=45s segments");
+        let sum: usize = segs.iter().map(|s| s.len()).sum();
+        assert_eq!(sum, total, "segments must preserve every audio byte");
+        for s in &segs {
+            assert!(s.len() <= MAX_REPLAY_SEGMENT_BYTES);
+            assert_eq!(s.len() % 2, 0, "segments must stay PCM16 sample-aligned");
+        }
+    }
+}
+

@@ -2064,9 +2064,132 @@ pub fn run() {
             set_overlay_hit_rect,
             get_hydrogen_status,
             run_hydrogen_vocab_sync_now,
+            reveal_vault_entry_in_explorer,
+            open_vault_folder,
+            get_vault_folder_path,
+            open_external_url,
+            translate_text,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Justsay desktop application");
+}
+
+#[tauri::command]
+fn get_vault_folder_path(state: State<'_, AppState>) -> String {
+    state.vault.recordings_dir().to_string_lossy().to_string()
+}
+
+#[tauri::command]
+fn open_vault_folder(state: State<'_, AppState>) -> Result<(), String> {
+    let dir = state.vault.recordings_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    open_path_in_os(&dir, false)
+}
+
+#[tauri::command]
+fn reveal_vault_entry_in_explorer(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<(), String> {
+    let entry = state
+        .vault
+        .get_entry(&id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "Recording not found".to_string())?;
+    let path = state.vault.wav_path(&entry.wav_filename);
+    if path.exists() {
+        open_path_in_os(&path, true)
+    } else {
+        open_path_in_os(&state.vault.recordings_dir(), false)
+    }
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://")
+        || trimmed.starts_with("http://")
+        || trimmed.starts_with("mailto:"))
+    {
+        return Err("Only http/https/mailto links are allowed.".to_string());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", trimmed])
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(trimmed)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(trimmed)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn translate_text(
+    state: State<'_, AppState>,
+    text: String,
+    target_language: Option<String>,
+) -> Result<String, String> {
+    let cfg = state.current_config();
+    let target = target_language.unwrap_or(cfg.translate_target_language);
+    kotha_core::live_client::translate_text_with_failover(
+        &state.key_pool,
+        Some(state.keys_path.as_path()),
+        &text,
+        &target,
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+fn open_path_in_os(path: &std::path::Path, select_file: bool) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        let mut cmd = std::process::Command::new("explorer.exe");
+        if select_file {
+            cmd.arg(format!("/select,{}", path.to_string_lossy()));
+        } else {
+            cmd.arg(path.to_string_lossy().to_string());
+        }
+        cmd.spawn().map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = std::process::Command::new("open");
+        if select_file {
+            cmd.arg("-R");
+        }
+        cmd.arg(path);
+        cmd.spawn().map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let target = if select_file {
+            path.parent().unwrap_or(path)
+        } else {
+            path
+        };
+        std::process::Command::new("xdg-open")
+            .arg(target)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
 }
 
 #[cfg(test)]

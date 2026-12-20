@@ -152,12 +152,20 @@ pub struct AppConfig {
     pub bangla_phonetic_enabled: bool,
     /// Optional Gemini 4 Hydrogen automatic English vocabulary learner
     pub hydrogen_vocab: HydrogenVocabConfig,
+    /// Optional custom directory where Audio Vault WAV files are stored (None = default app data dir)
+    pub vault_dir: Option<String>,
+    /// Optional global hotkey that translates spoken speech into `translate_target_language`
+    pub translate_shortcut: String,
+    /// Target language for Translate hotkey (e.g. "English", "Bangla", "Hindi", "Arabic")
+    pub translate_target_language: String,
+    /// Whether the user has dismissed the first-time AI Studio API key guide
+    pub has_seen_onboarding: bool,
 }
 
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            schema_version: 5,
+            schema_version: 6,
             push_to_talk_shortcut: "Right Alt".to_string(),
             toggle_shortcut: "Right Ctrl+Right Alt".to_string(),
             microphone_device: None,
@@ -165,7 +173,7 @@ impl Default for AppConfig {
             vad_mode: VadMode::Auto,
             language_codes: vec![],
             custom_vocabulary: vec![
-                "Kotha".to_string(),
+                "Justsay".to_string(),
                 "Gemini".to_string(),
                 "WhatsApp".to_string(),
                 "Instagram".to_string(),
@@ -193,6 +201,10 @@ impl Default for AppConfig {
             theme: AppTheme::System,
             bangla_phonetic_enabled: true,
             hydrogen_vocab: HydrogenVocabConfig::default(),
+            vault_dir: None,
+            translate_shortcut: "Shift+Right Alt".to_string(),
+            translate_target_language: "English".to_string(),
+            has_seen_onboarding: false,
         }
     }
 }

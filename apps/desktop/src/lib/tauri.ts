@@ -537,3 +537,37 @@ export async function setHotkeysSuspended(suspended: boolean): Promise<void> {
   }
   await invoke('set_hotkeys_suspended', { suspended });
 }
+
+export async function revealVaultEntryInExplorer(id: string): Promise<void> {
+  if (!hasTauri()) return;
+  await invoke('reveal_vault_entry_in_explorer', { id });
+}
+
+export async function openVaultFolder(): Promise<void> {
+  if (!hasTauri()) return;
+  await invoke('open_vault_folder');
+}
+
+export async function getVaultFolderPath(): Promise<string> {
+  if (!hasTauri()) return '~/.local/share/Kotha/vault';
+  return invoke<string>('get_vault_folder_path');
+}
+
+export async function openExternalUrl(url: string): Promise<void> {
+  if (!hasTauri()) {
+    window.open(url, '_blank', 'noopener,noreferrer');
+    return;
+  }
+  await invoke('open_external_url', { url });
+}
+
+export async function translateText(
+  text: string,
+  targetLanguage?: string
+): Promise<string> {
+  if (!hasTauri()) return text;
+  return invoke<string>('translate_text', {
+    text,
+    targetLanguage: targetLanguage ?? null,
+  });
+}

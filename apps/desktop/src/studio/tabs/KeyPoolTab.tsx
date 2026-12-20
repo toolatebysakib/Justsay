@@ -3,14 +3,18 @@ import {
   Check,
   ChevronDown,
   ChevronUp,
+  ExternalLink,
   Eye,
   EyeOff,
+  HelpCircle,
   RefreshCw,
   Trash2,
+  X,
   Zap,
 } from 'lucide-react';
 import {
   clearApiKey,
+  openExternalUrl,
   setApiKey,
   testAllApiKeys,
   testApiKeySlot,
@@ -32,6 +36,9 @@ export function KeyPoolTab({ keyPool, onKeysChange, onRefresh, onToast }: KeyPoo
   const [testingAll, setTestingAll] = useState(false);
   const [savingSlot, setSavingSlot] = useState<number | null>(null);
   const [localCooldowns, setLocalCooldowns] = useState<Record<number, number>>({});
+  const [showGuide, setShowGuide] = useState<boolean>(
+    () => !keyPool.slots.some((s) => s.hasKey)
+  );
 
   useEffect(() => {
     const next: Record<number, number> = {};
@@ -176,16 +183,81 @@ export function KeyPoolTab({ keyPool, onKeysChange, onRefresh, onToast }: KeyPoo
     <div className="studio-container">
       <div className="page-header">
         <h1 className="page-title">API Keys</h1>
-        <button
-          type="button"
-          className="btn btn-sm btn-primary"
-          onClick={() => void handleTestAll()}
-          disabled={testingAll || configuredCount === 0}
-        >
-          <Zap size={13} className={testingAll ? 'spin' : ''} />
-          {testingAll ? 'Testing…' : 'Test All'}
-        </button>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() => void openExternalUrl('https://aistudio.google.com/apikey')}
+            title="Open Google AI Studio API Keys"
+          >
+            <ExternalLink size={13} />
+            Get API Key
+          </button>
+          <button
+            type="button"
+            className="btn btn-icon"
+            onClick={() => setShowGuide((v) => !v)}
+            title="Quick start guide"
+            aria-label="Quick start guide"
+          >
+            <HelpCircle size={15} />
+          </button>
+          <button
+            type="button"
+            className="btn btn-sm btn-primary"
+            onClick={() => void handleTestAll()}
+            disabled={testingAll || configuredCount === 0}
+          >
+            <Zap size={13} className={testingAll ? 'spin' : ''} />
+            {testingAll ? 'Testing…' : 'Test All'}
+          </button>
+        </div>
       </div>
+
+      {showGuide && (
+        <section
+          style={{
+            marginBottom: 14,
+            padding: '14px 16px',
+            borderRadius: 12,
+            border: '1px solid var(--border-subtle)',
+            background: 'var(--bg-elevated)',
+            position: 'relative',
+          }}
+        >
+          <button
+            type="button"
+            className="btn btn-icon"
+            onClick={() => setShowGuide(false)}
+            aria-label="Close guide"
+            style={{ position: 'absolute', top: 10, right: 10 }}
+          >
+            <X size={14} />
+          </button>
+          <div style={{ fontSize: 13, fontWeight: 700, marginBottom: 8 }}>
+            Quick Setup (Free Google AI Studio Key)
+          </div>
+          <ol
+            style={{
+              margin: 0,
+              paddingLeft: 18,
+              fontSize: 12.5,
+              lineHeight: 1.65,
+              color: 'var(--ink-secondary)',
+            }}
+          >
+            <li>
+              Click <strong>Get API Key</strong> above to open Google AI Studio.
+            </li>
+            <li>
+              Create a free key, copy it, and paste it into <strong>Key 1</strong> (add backup keys 2–5 anytime).
+            </li>
+            <li>
+              Hold <strong>Right Alt</strong> to dictate — or press <strong>Right Ctrl + Right Alt</strong> for hands-free mode.
+            </li>
+          </ol>
+        </section>
+      )}
 
       {/* 5 Minimal Key Cards */}
       <div className="slots-list">
@@ -204,7 +276,7 @@ export function KeyPoolTab({ keyPool, onKeysChange, onRefresh, onToast }: KeyPoo
             ? 'state-neutral'
             : slot.health === 'healthy'
               ? 'state-healthy'
-              : slot.health === 'invalid' || slot.health === 'cooldown' || Boolean(slot.lastError)
+              : slot.health === 'invalid' || slot.health === 'cooldown'
                 ? 'state-error'
                 : 'state-neutral';
 
