@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 import { AlertCircle, Check } from 'lucide-react';
 import { HUD_DESIGNS } from '../components/HudDesignPicker';
 import { WaveformCanvas } from '../components/WaveformCanvas';
+import { buildLiquidGlassDisplacementMap } from '../lib/liquidGlass';
 import { createIdleHud, DEFAULT_APP_CONFIG } from '../lib/mockPreview';
 import {
   getAppSnapshot,
@@ -55,11 +56,16 @@ export function OverlayApp() {
   });
   const [previewStyleOverride, setPreviewStyleOverride] = useState<HudStyle | null>(null);
   const [previewSizeOverride, setPreviewSizeOverride] = useState<PillSize | null>(null);
+  const [glassMapUrl, setGlassMapUrl] = useState<string>('');
 
   const pillRef = useRef<HTMLButtonElement | null>(null);
   const isBrowserPreview = !hasTauri();
   const hudStyle: HudStyle = previewStyleOverride ?? config.hudStyle ?? 'liquid_minimal';
   const pillSize: PillSize = previewSizeOverride ?? config.pillSize ?? 'compact';
+
+  useEffect(() => {
+    setGlassMapUrl(buildLiquidGlassDisplacementMap(256, 96, 0.48, 1.5));
+  }, []);
 
   useEffect(() => {
     let mounted = true;
@@ -258,6 +264,79 @@ export function OverlayApp() {
             ))}
           </div>
         </div>
+      )}
+      {glassMapUrl && (
+        <svg
+          width="0"
+          height="0"
+          style={{ position: 'absolute', pointerEvents: 'none' }}
+          aria-hidden="true"
+        >
+          <defs>
+            <filter
+              id="liquid-glass-refract"
+              x="-15%"
+              y="-15%"
+              width="130%"
+              height="130%"
+              colorInterpolationFilters="sRGB"
+            >
+              <feImage
+                href={glassMapUrl}
+                x="0%"
+                y="0%"
+                width="100%"
+                height="100%"
+                preserveAspectRatio="none"
+                result="dispMap"
+              />
+              <feDisplacementMap
+                in="SourceGraphic"
+                in2="dispMap"
+                scale="16"
+                xChannelSelector="R"
+                yChannelSelector="G"
+                result="redShift"
+              />
+              <feColorMatrix
+                in="redShift"
+                type="matrix"
+                values="1 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 0 1 0"
+                result="redOnly"
+              />
+              <feDisplacementMap
+                in="SourceGraphic"
+                in2="dispMap"
+                scale="13"
+                xChannelSelector="R"
+                yChannelSelector="G"
+                result="greenShift"
+              />
+              <feColorMatrix
+                in="greenShift"
+                type="matrix"
+                values="0 0 0 0 0  0 1 0 0 0  0 0 0 0 0  0 0 0 1 0"
+                result="greenOnly"
+              />
+              <feDisplacementMap
+                in="SourceGraphic"
+                in2="dispMap"
+                scale="10"
+                xChannelSelector="R"
+                yChannelSelector="G"
+                result="blueShift"
+              />
+              <feColorMatrix
+                in="blueShift"
+                type="matrix"
+                values="0 0 0 0 0  0 0 0 0 0  0 0 1 0 0  0 0 0 1 0"
+                result="blueOnly"
+              />
+              <feBlend in="redOnly" in2="greenOnly" mode="screen" result="rg" />
+              <feBlend in="rg" in2="blueOnly" mode="screen" />
+            </filter>
+          </defs>
+        </svg>
       )}
     </div>
   );

@@ -16,7 +16,7 @@
       href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap"
       rel="stylesheet"
     />
-    <link rel="stylesheet" href="./styles.css" />
+    <link rel="stylesheet" href="./styles.css?v=3" />
   </head>
   <body>
     <main>
@@ -311,29 +311,40 @@
         </div>
 
         <div class="container preview-stack">
-          <!-- Interactive Pill Previewer -->
+          <!-- Interactive REAL Liquid Glass Refraction Stage (inspired by al1h3n/liquid-rust) -->
           <div class="showcase-panel">
-            <div class="pill-stage" id="pill-stage">
+            <div class="pill-stage liquid-lens-stage" id="pill-stage">
+              <div class="lens-backdrop" aria-hidden="true">
+                <div class="lens-color-bar bar-1"></div>
+                <div class="lens-color-bar bar-2"></div>
+                <div class="lens-color-bar bar-3"></div>
+                <div class="lens-bg-words">
+                  <span>justsay · speak naturally</span>
+                  <strong>LIQUID GLASS OPTICS</strong>
+                  <span>Snell’s law refraction · η = 1.5 · Chromatic dispersion</span>
+                </div>
+              </div>
+
               <div class="stage-bg-toggle">
                 <button type="button" class="bg-btn active" data-bg="light">Light Screen</button>
                 <button type="button" class="bg-btn" data-bg="dark">Dark Screen</button>
               </div>
-              <div class="live-pill-wrap">
-                <div id="live-pill" class="ui-pill pill-lg pill-minimal">
-                  <span class="ui-pill-dot"></span>
-                  <span class="ui-wave"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span>
-                </div>
+
+              <div id="live-pill" class="ui-pill pill-lg pill-real-glass pill-minimal draggable-lens" role="slider" tabindex="0" aria-label="Draggable Liquid Glass pill lens">
+                <span class="ui-pill-dot"></span>
+                <span class="ui-wave"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span>
               </div>
-              <div class="pill-caption" id="pill-caption">Liquid Minimal — Click-only, zero outer glow</div>
+
+              <div class="pill-caption" id="pill-caption">Drag the pill across the text to see real Snell’s-law refraction</div>
             </div>
 
             <div class="pill-picker-row" role="group" aria-label="Pill style picker">
-              <button type="button" class="style-chip active" data-style="minimal" data-label="Liquid Minimal — Click-only, zero outer glow">Minimal</button>
-              <button type="button" class="style-chip" data-style="aura" data-label="Aura Ribbon — Soft crimson gradient, flat edge">Aura Ribbon</button>
-              <button type="button" class="style-chip" data-style="prism" data-label="Prism Wave — Spectrum bars, clean glass frame">Prism Wave</button>
-              <button type="button" class="style-chip" data-style="aurora" data-label="Aurora Veil — Emerald &amp; teal ribbon feel">Aurora Veil</button>
-              <button type="button" class="style-chip" data-style="ember" data-label="Ember Spark — Warm amber studio cue">Ember Spark</button>
-              <button type="button" class="style-chip" data-style="crystal" data-label="Crystal EQ — Light frosted glass for white apps">Crystal EQ</button>
+              <button type="button" class="style-chip active" data-style="minimal" data-label="Clear Liquid Glass — Drag across text to see real lensing">Clear Glass</button>
+              <button type="button" class="style-chip" data-style="aura" data-label="Aura Tint — Refracted warm glass with lit rim">Aura Tint</button>
+              <button type="button" class="style-chip" data-style="prism" data-label="Prism Dispersion — Per-channel RGB edge bending">Prism</button>
+              <button type="button" class="style-chip" data-style="aurora" data-label="Aurora Glass — Emerald tint &amp; crisp meniscus rim">Aurora</button>
+              <button type="button" class="style-chip" data-style="ember" data-label="Ember Glass — Warm amber adaptive glass">Ember</button>
+              <button type="button" class="style-chip" data-style="crystal" data-label="Crystal Frost — Frosted light adaptive pill">Crystal</button>
             </div>
           </div>
 
@@ -525,6 +536,7 @@
       </div>
     </footer>
 
-    <script src="./app.js"></script>
+    <svg id="liquid-glass-svg" width="0" height="0" style="position:absolute;pointer-events:none" aria-hidden="true"></svg>
+    <script src="./app.js?v=4"></script>
   </body>
 </html>

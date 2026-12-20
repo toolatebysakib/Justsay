@@ -14,6 +14,80 @@ document.querySelectorAll("[data-dl]").forEach((el) => {
   }
 });
 
+// ---------------------------------------------------------------------------
+// Real Optical Liquid Glass Refraction Filter (inspired by al1h3n/liquid-rust)
+// Generates a Snell's law (eta = 1.5) squircle bevel normal map + per-channel
+// RGB chromatic dispersion inside an inline SVG <filter>.
+// ---------------------------------------------------------------------------
+function mountLiquidGlassFilter() {
+  const svg = document.getElementById("liquid-glass-svg");
+  if (!svg) return;
+
+  const w = 256;
+  const h = 96;
+  const canvas = document.createElement("canvas");
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+
+  const img = ctx.createImageData(w, h);
+  const data = img.data;
+  const r = Math.min(w, h) * 0.5;
+  const bevel = r * 0.52;
+  const n1OverN2 = 1.0 / 1.5;
+
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const px = x + 0.5 - w * 0.5;
+      const py = y + 0.5 - h * 0.5;
+      const halfStraight = Math.max(0, w * 0.5 - r);
+      const qx = Math.max(Math.abs(px) - halfStraight, 0);
+      const dist = Math.hypot(qx, py);
+      const sdf = dist - r;
+
+      let dx = 0;
+      let dy = 0;
+
+      if (sdf < 0 && -sdf < bevel) {
+        const t = Math.max(0, Math.min(1, -sdf / bevel));
+        const sinTheta = Math.sqrt(Math.max(0, 1 - t * t));
+        const sinT = Math.min(0.99, n1OverN2 * sinTheta);
+        const deflection = Math.max(0, sinTheta - sinT) * (1 - t * t * 0.85);
+        const len = dist > 0.0001 ? dist : 1;
+        dx = -((px >= 0 ? 1 : -1) * (qx / len)) * deflection;
+        dy = -(py / len) * deflection;
+      }
+
+      const idx = (y * w + x) * 4;
+      data[idx] = Math.round(Math.max(0, Math.min(255, 128 + dx * 127)));
+      data[idx + 1] = Math.round(Math.max(0, Math.min(255, 128 + dy * 127)));
+      data[idx + 2] = 128;
+      data[idx + 3] = 255;
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+  const mapUrl = canvas.toDataURL("image/png");
+
+  svg.innerHTML = `
+    <defs>
+      <filter id="liquid-glass-refract" x="-15%" y="-15%" width="130%" height="130%" color-interpolation-filters="sRGB">
+        <feImage href="${mapUrl}" x="0%" y="0%" width="100%" height="100%" preserveAspectRatio="none" result="dispMap" />
+        <feDisplacementMap in="SourceGraphic" in2="dispMap" scale="22" xChannelSelector="R" yChannelSelector="G" result="redShift" />
+        <feColorMatrix in="redShift" type="matrix" values="1 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 0 1 0" result="redOnly" />
+        <feDisplacementMap in="SourceGraphic" in2="dispMap" scale="18" xChannelSelector="R" yChannelSelector="G" result="greenShift" />
+        <feColorMatrix in="greenShift" type="matrix" values="0 0 0 0 0  0 1 0 0 0  0 0 0 0 0  0 0 0 1 0" result="greenOnly" />
+        <feDisplacementMap in="SourceGraphic" in2="dispMap" scale="14" xChannelSelector="R" yChannelSelector="G" result="blueShift" />
+        <feColorMatrix in="blueShift" type="matrix" values="0 0 0 0 0  0 0 0 0 0  0 0 1 0 0  0 0 0 1 0" result="blueOnly" />
+        <feBlend in="redOnly" in2="greenOnly" mode="screen" result="rg" />
+        <feBlend in="rg" in2="blueOnly" mode="screen" />
+      </filter>
+    </defs>
+  `;
+}
+
+mountLiquidGlassFilter();
+
 // Interactive 3-Card Platform Showcase
 const segTabs = document.querySelectorAll(".seg-tab");
 const trioCards = document.querySelectorAll(".trio-card");
@@ -36,7 +110,7 @@ trioCards.forEach((card) => {
   card.addEventListener("click", () => activateMode(card.dataset.card));
 });
 
-// Interactive Live Pill Style Switcher
+// Interactive Draggable Liquid Glass Pill Lens
 const livePill = document.getElementById("live-pill");
 const pillCaption = document.getElementById("pill-caption");
 const pillStage = document.getElementById("pill-stage");
@@ -48,7 +122,7 @@ styleChips.forEach((chip) => {
     styleChips.forEach((c) => c.classList.remove("active"));
     chip.classList.add("active");
     if (livePill) {
-      livePill.className = `ui-pill pill-lg pill-${chip.dataset.style}`;
+      livePill.className = `ui-pill pill-lg pill-real-glass pill-${chip.dataset.style} draggable-lens`;
     }
     if (pillCaption && chip.dataset.label) {
       pillCaption.textContent = chip.dataset.label;
@@ -65,6 +139,35 @@ bgBtns.forEach((btn) => {
     }
   });
 });
+
+if (livePill && pillStage) {
+  let dragging = false;
+  let offsetX = 0;
+  let offsetY = 0;
+
+  livePill.addEventListener("pointerdown", (e) => {
+    dragging = true;
+    livePill.setPointerCapture(e.pointerId);
+    const pillRect = livePill.getBoundingClientRect();
+    offsetX = e.clientX - (pillRect.left + pillRect.width / 2);
+    offsetY = e.clientY - (pillRect.top + pillRect.height / 2);
+  });
+
+  livePill.addEventListener("pointermove", (e) => {
+    if (!dragging) return;
+    const stageRect = pillStage.getBoundingClientRect();
+    const x = Math.max(76, Math.min(stageRect.width - 76, e.clientX - stageRect.left - offsetX));
+    const y = Math.max(36, Math.min(stageRect.height - 46, e.clientY - stageRect.top - offsetY));
+    livePill.style.left = `${x}px`;
+    livePill.style.top = `${y}px`;
+  });
+
+  const endDrag = () => {
+    dragging = false;
+  };
+  livePill.addEventListener("pointerup", endDrag);
+  livePill.addEventListener("pointercancel", endDrag);
+}
 
 // Feedback & Bug Report Form -> GitHub Issues + Email fallback
 const form = document.getElementById("feedback-form");

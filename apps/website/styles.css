@@ -813,31 +813,115 @@ kbd {
 .pill-stage {
   position: relative;
   border-radius: 16px;
-  padding: 46px 20px 28px;
+  min-height: 220px;
+  padding: 20px;
   background: #ffffff;
   border: 1px solid #e2e8f0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
   text-align: center;
+  user-select: none;
+  -webkit-user-select: none;
   transition: background 0.2s ease, border-color 0.2s ease;
 }
 
 .pill-stage.dark {
-  background: #0d1017;
+  background: #0b0e14;
   border-color: #1e293b;
+}
+
+.lens-backdrop {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  overflow: hidden;
+}
+
+.lens-color-bar {
+  position: absolute;
+  border-radius: 999px;
+  opacity: 0.9;
+}
+
+.lens-color-bar.bar-1 {
+  width: 240px;
+  height: 44px;
+  left: 6%;
+  top: 26%;
+  transform: rotate(-14deg);
+  background: linear-gradient(90deg, #2563eb, #38bdf8);
+}
+
+.lens-color-bar.bar-2 {
+  width: 210px;
+  height: 36px;
+  right: 8%;
+  top: 22%;
+  transform: rotate(12deg);
+  background: linear-gradient(90deg, #f97316, #fb7185);
+}
+
+.lens-color-bar.bar-3 {
+  width: 280px;
+  height: 38px;
+  left: 26%;
+  bottom: 20%;
+  transform: rotate(-4deg);
+  background: linear-gradient(90deg, #10b981, #0ea5e9);
+}
+
+.lens-bg-words {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 12px;
+}
+
+.lens-bg-words strong {
+  font-size: clamp(24px, 4vw, 38px);
+  font-weight: 800;
+  letter-spacing: -0.04em;
+  color: #0f172a;
+}
+
+.lens-bg-words span {
+  font-size: 13px;
+  font-weight: 600;
+  color: #334155;
+}
+
+.pill-stage.dark .lens-bg-words strong {
+  color: #f8fafc;
+}
+
+.pill-stage.dark .lens-bg-words span {
+  color: #cbd5e1;
 }
 
 .stage-bg-toggle {
   position: absolute;
   top: 12px;
   right: 12px;
+  z-index: 5;
   display: inline-flex;
   gap: 2px;
   padding: 3px;
   border-radius: 999px;
-  background: rgba(15, 23, 42, 0.06);
+  background: rgba(15, 23, 42, 0.08);
+  backdrop-filter: blur(8px);
 }
 
 .pill-stage.dark .stage-bg-toggle {
-  background: rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.14);
 }
 
 .bg-btn {
@@ -857,50 +941,98 @@ kbd {
   color: #0f172a;
 }
 
-.live-pill-wrap {
-  display: flex;
-  justify-content: center;
-  margin-bottom: 14px;
-}
-
-/* Crisp Zero-Outer-Glow Pills */
+/* Genuine Optical Liquid Glass Capsule (Snell's law displacement + rim lighting, NOT flat opacity fade) */
 .ui-pill {
+  position: relative;
   display: inline-flex;
   align-items: center;
   gap: 9px;
   height: 28px;
   padding: 0 12px;
   border-radius: 999px;
-  border: 1px solid rgba(255, 255, 255, 0.28);
+  border: 0.5px solid rgba(15, 23, 42, 0.24);
+  overflow: hidden;
   transition: background 0.2s ease, border-color 0.2s ease;
 }
 
+.ui-pill::before {
+  content: "";
+  position: absolute;
+  inset: 1px;
+  border-radius: 999px;
+  background: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.42) 0%,
+    rgba(255, 255, 255, 0.08) 30%,
+    rgba(255, 255, 255, 0) 58%,
+    rgba(255, 255, 255, 0.14) 100%
+  );
+  pointer-events: none;
+}
+
 .ui-pill.pill-lg {
-  height: 36px;
-  padding: 0 18px;
-  gap: 11px;
+  height: 54px;
+  min-width: 148px;
+  padding: 0 24px;
+  gap: 13px;
+  justify-content: center;
+}
+
+.pill-real-glass {
+  backdrop-filter: url(#liquid-glass-refract) blur(2.5px) saturate(195%) brightness(1.06);
+  -webkit-backdrop-filter: blur(14px) saturate(195%) brightness(1.06);
+  box-shadow:
+    inset 0 1.5px 1px rgba(255, 255, 255, 0.78),
+    inset 0 -1.5px 1px rgba(255, 255, 255, 0.34),
+    inset 1.5px 0 2px rgba(255, 255, 255, 0.34),
+    inset -1.5px 0 2px rgba(255, 255, 255, 0.24),
+    inset 0 0 14px rgba(40, 40, 40, 0.14),
+    0 2px 6px rgba(15, 23, 42, 0.12);
+}
+
+.draggable-lens {
+  position: absolute;
+  z-index: 4;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  cursor: grab;
+  touch-action: none;
+}
+
+.draggable-lens:active {
+  cursor: grabbing;
 }
 
 .ui-pill-dot {
-  width: 7px;
-  height: 7px;
+  position: relative;
+  z-index: 2;
+  width: 8px;
+  height: 8px;
   border-radius: 50%;
   background: #22c55e;
 }
 
 .ui-wave {
+  position: relative;
+  z-index: 2;
   display: inline-flex;
   align-items: center;
   gap: 3px;
-  height: 16px;
+  height: 18px;
 }
 
 .ui-wave i {
   display: block;
   width: 2.5px;
   border-radius: 99px;
-  background: rgba(255, 255, 255, 0.92);
+  background: #0f172a;
   animation: wave 1.3s ease-in-out infinite;
+}
+
+.pill-stage.dark .ui-wave i,
+.mini-pill-bar .ui-wave i {
+  background: rgba(255, 255, 255, 0.94);
 }
 
 .ui-wave i:nth-child(1) { height: 6px; animation-delay: 0s; }
@@ -916,22 +1048,31 @@ kbd {
   50% { transform: scaleY(1); opacity: 1; }
 }
 
-.pill-minimal { background: linear-gradient(160deg, #1b202b, #0c0f15); }
-.pill-aura { background: linear-gradient(135deg, #4b1d28, #191322); border-color: rgba(255, 130, 102, 0.5); }
-.pill-prism { background: linear-gradient(130deg, #103854, #3b1c5d); border-color: rgba(192, 132, 252, 0.52); }
-.pill-prism .ui-wave i { background: linear-gradient(180deg, #67e8f9, #c084fc); }
-.pill-aurora { background: linear-gradient(130deg, #0b3c35, #182348); border-color: rgba(52, 211, 153, 0.5); }
-.pill-ember { background: linear-gradient(135deg, #471d12, #1a0f0f); border-color: rgba(251, 146, 60, 0.5); }
-.pill-crystal { background: linear-gradient(165deg, #ffffff, #e2e8f0); border-color: #cbd5e1; }
-.pill-crystal .ui-wave i { background: #334155; }
+.pill-minimal { background: linear-gradient(180deg, rgba(255, 255, 255, 0.2), rgba(255, 255, 255, 0.08)); }
+.pill-aura { background: linear-gradient(135deg, rgba(244, 63, 94, 0.22), rgba(251, 146, 60, 0.16)); border-color: rgba(244, 63, 94, 0.38); }
+.pill-prism { background: linear-gradient(130deg, rgba(56, 189, 248, 0.2), rgba(168, 85, 247, 0.18)); border-color: rgba(168, 85, 247, 0.36); }
+.pill-prism .ui-wave i { background: linear-gradient(180deg, #0284c7, #7c3aed); }
+.pill-stage.dark .pill-prism .ui-wave i { background: linear-gradient(180deg, #67e8f9, #c084fc); }
+.pill-aurora { background: linear-gradient(130deg, rgba(16, 185, 129, 0.2), rgba(14, 165, 233, 0.18)); border-color: rgba(16, 185, 129, 0.38); }
+.pill-ember { background: linear-gradient(135deg, rgba(249, 115, 22, 0.22), rgba(234, 179, 8, 0.16)); border-color: rgba(249, 115, 22, 0.38); }
+.pill-crystal { background: linear-gradient(165deg, rgba(255, 255, 255, 0.56), rgba(226, 232, 240, 0.34)); border-color: rgba(148, 163, 184, 0.5); }
+.pill-crystal .ui-wave i { background: #0f172a; }
+.mini-pill-bar .pill-minimal { background: linear-gradient(160deg, rgba(24, 28, 38, 0.85), rgba(10, 12, 18, 0.92)); }
 
 .pill-caption {
-  font-size: 12.5px;
+  position: absolute;
+  bottom: 10px;
+  left: 0;
+  right: 0;
+  z-index: 3;
+  font-size: 11.5px;
+  font-weight: 500;
   color: var(--muted);
+  pointer-events: none;
 }
 
 .pill-stage.dark .pill-caption {
-  color: #94a3b8;
+  color: #cbd5e1;
 }
 
 .pill-picker-row {
