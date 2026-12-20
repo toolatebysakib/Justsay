@@ -14,6 +14,59 @@ document.querySelectorAll("[data-dl]").forEach((el) => {
   }
 });
 
+// Interactive 3-Card Platform Showcase
+const segTabs = document.querySelectorAll(".seg-tab");
+const trioCards = document.querySelectorAll(".trio-card");
+
+function activateMode(mode) {
+  segTabs.forEach((btn) => {
+    const active = btn.dataset.mode === mode;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-selected", String(active));
+  });
+  trioCards.forEach((card) => {
+    card.classList.toggle("active", card.dataset.card === mode);
+  });
+}
+
+segTabs.forEach((btn) => {
+  btn.addEventListener("click", () => activateMode(btn.dataset.mode));
+});
+trioCards.forEach((card) => {
+  card.addEventListener("click", () => activateMode(card.dataset.card));
+});
+
+// Interactive Live Pill Style Switcher
+const livePill = document.getElementById("live-pill");
+const pillCaption = document.getElementById("pill-caption");
+const pillStage = document.getElementById("pill-stage");
+const styleChips = document.querySelectorAll(".style-chip");
+const bgBtns = document.querySelectorAll(".bg-btn");
+
+styleChips.forEach((chip) => {
+  chip.addEventListener("click", () => {
+    styleChips.forEach((c) => c.classList.remove("active"));
+    chip.classList.add("active");
+    if (livePill) {
+      livePill.className = `ui-pill pill-lg pill-${chip.dataset.style}`;
+    }
+    if (pillCaption && chip.dataset.label) {
+      pillCaption.textContent = chip.dataset.label;
+    }
+  });
+});
+
+bgBtns.forEach((btn) => {
+  btn.addEventListener("click", () => {
+    bgBtns.forEach((b) => b.classList.remove("active"));
+    btn.classList.add("active");
+    if (pillStage) {
+      pillStage.classList.toggle("dark", btn.dataset.bg === "dark");
+    }
+  });
+});
+
+// Feedback & Bug Report Form -> GitHub Issues + Email fallback
 const form = document.getElementById("feedback-form");
 const emailBtn = document.getElementById("fb-email-btn");
 
