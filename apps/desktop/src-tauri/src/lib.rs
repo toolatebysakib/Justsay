@@ -169,6 +169,7 @@ struct ActiveDictation {
     vad_mode: VadMode,
     live_typing_mode: LiveTypingMode,
     live_typed_text: Arc<Mutex<String>>,
+    translate_mode: bool,
     event_task: tauri::async_runtime::JoinHandle<()>,
 }
 
@@ -516,6 +517,7 @@ async fn start_dictation_internal(
     state: &AppState,
     source_text: Option<String>,
     test_pad_mode: Option<bool>,
+    translate_mode: bool,
 ) -> Result<(), String> {
     let _op_guard = state.session_op_lock.lock().await;
 
@@ -660,7 +662,11 @@ async fn start_dictation_internal(
         active_slot: None,
         from_slot: None,
         to_slot: None,
-        message: None,
+        message: if translate_mode {
+            Some("TRANSLATE".to_string())
+        } else {
+            None
+        },
         started_at_ms: Some(started_at_ms),
         elapsed_ms: 0,
         is_test_pad,
@@ -850,6 +856,7 @@ async fn start_dictation_internal(
             vad_mode: cfg.vad_mode,
             live_typing_mode,
             live_typed_text,
+            translate_mode,
             event_task,
         });
     }
@@ -932,10 +939,29 @@ async fn stop_dictation_internal(
     };
 
     let raw_transcript = outcome.transcript.trim().to_string();
-    let processed_text = if raw_transcript.is_empty() {
+    let final_transcript = if active.translate_mode && !raw_transcript.is_empty() {
+        match kotha_core::live_client::translate_text_with_failover(
+            &state.key_pool,
+            Some(state.keys_path.as_path()),
+            &raw_transcript,
+            &cfg.translate_target_language,
+        )
+        .await
+        {
+            Ok(translated) if !translated.trim().is_empty() => translated.trim().to_string(),
+            Ok(_) => raw_transcript.clone(),
+            Err(e) => {
+                tracing::warn!("Translation fallback to raw transcript: {e}");
+                raw_transcript.clone()
+            }
+        }
+    } else {
+        raw_transcript.clone()
+    };
+    let processed_text = if final_transcript.is_empty() {
         String::new()
     } else {
-        cfg.apply_snippets(&raw_transcript)
+        cfg.apply_snippets(&final_transcript)
     };
 
     let mut insertion_status = "Empty".to_string();
@@ -1153,7 +1179,10 @@ async fn cancel_dictation_internal(app: &AppHandle, state: &AppState) -> Result<
 
 pub(crate) async fn hotkey_start_dictation(app: AppHandle, trigger: ActiveTrigger) {
     let state = app.state::<AppState>();
-    if let Err(err) = start_dictation_internal(&app, &state, None, Some(false)).await {
+    let is_translate = trigger == ActiveTrigger::Translate;
+    if let Err(err) =
+        start_dictation_internal(&app, &state, None, Some(false), is_translate).await
+    {
         tracing::warn!("Hotkey start dictation failed ({trigger:?}): {err}");
     }
 }
@@ -1172,7 +1201,7 @@ pub(crate) async fn hotkey_toggle_dictation(app: AppHandle) {
     } else {
         app.state::<HotkeyController>()
             .set_active_trigger(ActiveTrigger::Toggle);
-        if let Err(err) = start_dictation_internal(&app, &state, None, Some(false)).await {
+        if let Err(err) = start_dictation_internal(&app, &state, None, Some(false), false).await {
             tracing::warn!("Hotkey toggle dictation failed: {err}");
         }
     }
@@ -1193,6 +1222,7 @@ fn apply_config_update(
     next.sanitize();
     hotkey::validate_shortcut(&next.push_to_talk_shortcut)?;
     hotkey::validate_shortcut(&next.toggle_shortcut)?;
+    hotkey::validate_shortcut(&next.translate_shortcut)?;
 
     next.save_to_file(&state.config_path)
         .map_err(|e| format!("Failed to save config: {e}"))?;
@@ -1303,7 +1333,7 @@ async fn start_dictation(
 ) -> Result<(), String> {
     app.state::<HotkeyController>()
         .set_active_trigger(ActiveTrigger::Command);
-    start_dictation_internal(&app, &state, source_text, test_pad_mode).await
+    start_dictation_internal(&app, &state, source_text, test_pad_mode, false).await
 }
 
 #[tauri::command]

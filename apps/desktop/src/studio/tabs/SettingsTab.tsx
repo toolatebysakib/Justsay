@@ -183,6 +183,15 @@ export function SettingsTab({
   const [livePreviewTokens, setLivePreviewTokens] = useState<string>('');
   const [refreshingMics, setRefreshingMics] = useState(false);
   const [devOpen, setDevOpen] = useState(false);
+  const [editingVaultDir, setEditingVaultDir] = useState(false);
+  const [vaultDirDraft, setVaultDirDraft] = useState(config.vaultDir ?? '');
+  const [defaultVaultPath, setDefaultVaultPath] = useState('');
+
+  useEffect(() => {
+    void getVaultFolderPath().then((p) => {
+      if (p) setDefaultVaultPath(p);
+    });
+  }, []);
 
   const importInputRef = useRef<HTMLInputElement | null>(null);
   const capturedSetRef = useRef<Set<string>>(new Set());
@@ -205,7 +214,7 @@ export function SettingsTab({
       const existing: Array<{ id: 'ptt' | 'toggle' | 'translate'; value: string }> = [
         { id: 'ptt', value: config.pushToTalkShortcut },
         { id: 'toggle', value: config.toggleShortcut },
-        { id: 'translate', value: config.translateShortcut ?? 'Shift+Right Alt' },
+        { id: 'translate', value: config.translateShortcut ?? 'Left Alt' },
       ];
       if (existing.some((item) => item.id !== target && item.value.trim().toLowerCase() === norm)) {
         onToast('Push-to-Talk, Hands-Free, and Translate hotkeys must be different.', 'error');
@@ -431,18 +440,18 @@ export function SettingsTab({
             >
               {recordingTarget === 'translate'
                 ? livePreviewTokens || 'Press keys…'
-                : config.translateShortcut ?? 'Shift+Right Alt'}
+                : config.translateShortcut ?? 'Left Alt'}
             </button>
-            {(config.translateShortcut ?? 'Shift+Right Alt') !== 'Shift+Right Alt' && (
+            {(config.translateShortcut ?? 'Left Alt') !== 'Left Alt' && (
               <button
                 type="button"
                 className="btn btn-xs btn-ghost"
-                title="Reset to Shift+Right Alt"
-                aria-label="Reset Translate to Shift+Right Alt"
+                title="Reset to Left Alt"
+                aria-label="Reset Translate to Left Alt"
                 onClick={() =>
                   void onUpdateConfig({
                     ...config,
-                    translateShortcut: 'Shift+Right Alt',
+                    translateShortcut: 'Left Alt',
                   })
                 }
               >
@@ -554,27 +563,87 @@ export function SettingsTab({
 
       {/* Audio Vault Storage Folder */}
       <section className="card card-compact">
-        <div className="switch-row" style={{ marginBottom: 0 }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 9 }}>
-            <FolderOpen size={14} color="var(--ink-secondary)" />
-            <span className="switch-label">Audio Vault Folder</span>
+        <div className="switch-row" style={{ marginBottom: editingVaultDir ? 10 : 0 }}>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0, flex: 1 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 9 }}>
+              <FolderOpen size={14} color="var(--ink-secondary)" />
+              <span className="switch-label">Audio Vault Folder</span>
+            </div>
+            <span
+              style={{
+                fontSize: 11.5,
+                color: 'var(--ink-tertiary)',
+                fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap',
+              }}
+              title={config.vaultDir || defaultVaultPath}
+            >
+              {config.vaultDir || defaultVaultPath || 'Default app data folder'}
+            </span>
           </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
             <button
               type="button"
               className="btn btn-sm"
               onClick={() => {
-                void getVaultFolderPath().then((p) => {
-                  onToast(p);
-                });
-                void openVaultFolder();
+                setVaultDirDraft(config.vaultDir ?? defaultVaultPath);
+                setEditingVaultDir((v) => !v);
               }}
             >
+              {editingVaultDir ? 'Cancel' : 'Change'}
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => void openVaultFolder()}
+            >
               <FolderOpen size={13} />
-              Open Folder
+              Open
             </button>
           </div>
         </div>
+
+        {editingVaultDir && (
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <input
+              type="text"
+              className="input"
+              style={{ flex: 1, fontSize: 12.5, fontFamily: 'ui-monospace, monospace' }}
+              value={vaultDirDraft}
+              placeholder="C:\Users\You\Documents\JustsayVault"
+              onChange={(e) => setVaultDirDraft(e.target.value)}
+            />
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              onClick={() => {
+                const nextPath = vaultDirDraft.trim() || null;
+                void onUpdateConfig({ ...config, vaultDir: nextPath });
+                setEditingVaultDir(false);
+                onToast(nextPath ? 'Vault folder updated' : 'Vault folder reset to default');
+              }}
+            >
+              Save
+            </button>
+            {config.vaultDir && (
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost"
+                title="Reset to default folder"
+                onClick={() => {
+                  void onUpdateConfig({ ...config, vaultDir: null });
+                  setVaultDirDraft(defaultVaultPath);
+                  setEditingVaultDir(false);
+                  onToast('Vault folder reset to default');
+                }}
+              >
+                <RotateCcw size={12} />
+              </button>
+            )}
+          </div>
+        )}
       </section>
 
       {/* Floating HUD: 12 Liquid Glass Presets + Size + Placement */}

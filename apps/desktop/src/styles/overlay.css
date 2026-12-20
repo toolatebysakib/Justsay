@@ -363,6 +363,18 @@ body,
   border-color: rgba(245, 158, 11, 0.6);
 }
 
+.hud-pill.is-translating {
+  background: linear-gradient(135deg, rgba(37, 99, 235, 0.34), rgba(79, 70, 229, 0.28)) !important;
+  border-color: rgba(96, 165, 250, 0.68) !important;
+  color: #eff6ff;
+}
+
+.hud-translate-icon {
+  flex-shrink: 0;
+  color: #93c5fd;
+  margin-right: 5px;
+}
+
 .hud-wave-wrap {
   position: relative;
   z-index: 1;

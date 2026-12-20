@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { AlertCircle, Check } from 'lucide-react';
+import { AlertCircle, Check, Languages } from 'lucide-react';
 import { HUD_DESIGNS } from '../components/HudDesignPicker';
 import { WaveformCanvas } from '../components/WaveformCanvas';
 import { buildLiquidGlassDisplacementMap } from '../lib/liquidGlass';
@@ -143,6 +143,7 @@ export function OverlayApp() {
   const isRecovering = hud.status === 'recovering';
   const isProcessing = hud.status === 'processing' || hud.status === 'connecting';
   const isCompactSuccess = hud.status === 'inserted';
+  const isTranslating = hud.message === 'TRANSLATE' && (isListening || isProcessing);
 
   const waveDimensions =
     pillSize === 'micro'
@@ -156,7 +157,7 @@ export function OverlayApp() {
       <button
         ref={pillRef}
         type="button"
-        className={`hud-pill state-${hud.status} style-${hudStyle} size-${pillSize}`}
+        className={`hud-pill state-${hud.status} style-${hudStyle} size-${pillSize} ${isTranslating ? 'is-translating' : ''}`}
         onClick={handlePillClick}
         aria-label={isListening ? 'Stop dictation' : 'Click to toggle hands-free dictation'}
         title={isListening ? 'Click to stop' : 'Click for hands-free dictation'}
@@ -169,6 +170,7 @@ export function OverlayApp() {
 
         {isProcessing && (
           <div className="hud-dots" aria-hidden="true">
+            {isTranslating && <Languages size={12} strokeWidth={2.2} className="hud-translate-icon" />}
             <span className="hud-dot" />
             <span className="hud-dot" />
             <span className="hud-dot" />
@@ -177,6 +179,7 @@ export function OverlayApp() {
 
         {isListening && (
           <div className="hud-wave-wrap">
+            {isTranslating && <Languages size={12} strokeWidth={2.2} className="hud-translate-icon" />}
             <WaveformCanvas
               bars={levels.bars}
               rms={levels.rms}

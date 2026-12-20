@@ -16,6 +16,7 @@ pub enum ActiveTrigger {
     None,
     PushToTalk,
     Toggle,
+    Translate,
     Command,
 }
 
@@ -372,6 +373,8 @@ pub fn validate_shortcut(raw: &str) -> Result<String, String> {
 pub enum HookAction {
     StartPtt,
     StopPtt,
+    StartTranslate,
+    StopTranslate,
     PromotePttToToggle,
     ToggleDictation,
     CancelDictation,
@@ -387,6 +390,7 @@ pub struct HookOutcome {
 pub enum HookSessionState {
     Idle,
     PttHeld,
+    TranslateHeld,
     HandsFreeActive,
 }
 
@@ -394,6 +398,7 @@ pub enum HookSessionState {
 pub struct HookStateMachine {
     pub ptt: Option<ParsedShortcut>,
     pub toggle: Option<ParsedShortcut>,
+    pub translate: Option<ParsedShortcut>,
     pub escape_enabled: bool,
     pub suspended: bool,
     pub session_state: HookSessionState,
@@ -405,9 +410,18 @@ pub struct HookStateMachine {
 
 impl HookStateMachine {
     pub fn new(ptt: Option<ParsedShortcut>, toggle: Option<ParsedShortcut>) -> Self {
+        Self::with_translate(ptt, toggle, None)
+    }
+
+    pub fn with_translate(
+        ptt: Option<ParsedShortcut>,
+        toggle: Option<ParsedShortcut>,
+        translate: Option<ParsedShortcut>,
+    ) -> Self {
         Self {
             ptt,
             toggle,
+            translate,
             escape_enabled: false,
             suspended: false,
             session_state: HookSessionState::Idle,
@@ -421,6 +435,17 @@ impl HookStateMachine {
     pub fn update_shortcuts(&mut self, ptt: Option<ParsedShortcut>, toggle: Option<ParsedShortcut>) {
         self.ptt = ptt;
         self.toggle = toggle;
+    }
+
+    pub fn update_all_shortcuts(
+        &mut self,
+        ptt: Option<ParsedShortcut>,
+        toggle: Option<ParsedShortcut>,
+        translate: Option<ParsedShortcut>,
+    ) {
+        self.ptt = ptt;
+        self.toggle = toggle;
+        self.translate = translate;
     }
 
     pub fn set_suspended(&mut self, suspended: bool) {
@@ -458,9 +483,15 @@ impl HookStateMachine {
             .is_some_and(|s| s.is_satisfied_by(&self.held))
     }
 
-    fn should_suppress_single_ptt_key(&self, key: PhysicalKey) -> bool {
-        if let Some(ptt) = &self.ptt {
-            if ptt.is_single_standalone_key() && ptt.matchers[0].matches_key(key) {
+    fn matches_translate(&self) -> bool {
+        self.translate
+            .as_ref()
+            .is_some_and(|s| s.is_satisfied_by(&self.held))
+    }
+
+    fn should_suppress_single_key(shortcut: &Option<ParsedShortcut>, key: PhysicalKey) -> bool {
+        if let Some(sc) = shortcut {
+            if sc.is_single_standalone_key() && sc.matchers[0].matches_key(key) {
                 return matches!(
                     key,
                     PhysicalKey::LeftAlt
@@ -471,6 +502,14 @@ impl HookStateMachine {
             }
         }
         false
+    }
+
+    fn should_suppress_single_ptt_key(&self, key: PhysicalKey) -> bool {
+        Self::should_suppress_single_key(&self.ptt, key)
+    }
+
+    fn should_suppress_single_translate_key(&self, key: PhysicalKey) -> bool {
+        Self::should_suppress_single_key(&self.translate, key)
     }
 
     fn record_down_outcome(
@@ -543,6 +582,16 @@ impl HookStateMachine {
                 return self.record_down_outcome(key, Some(HookAction::ToggleDictation), true);
             }
 
+            if self.session_state == HookSessionState::Idle && self.matches_translate() {
+                self.session_state = HookSessionState::TranslateHeld;
+                let suppress = self.should_suppress_single_translate_key(key)
+                    || self
+                        .translate
+                        .as_ref()
+                        .is_some_and(|p| p.canonical_contains_non_modifier());
+                return self.record_down_outcome(key, Some(HookAction::StartTranslate), suppress);
+            }
+
             if self.session_state == HookSessionState::Idle && self.matches_ptt() {
                 self.session_state = HookSessionState::PttHeld;
                 self.ptt_started_at = Some(now);
@@ -554,7 +603,8 @@ impl HookStateMachine {
                 return self.record_down_outcome(key, Some(HookAction::StartPtt), suppress);
             }
 
-            let suppress = self.should_suppress_single_ptt_key(key) && self.matches_ptt();
+            let suppress = (self.should_suppress_single_ptt_key(key) && self.matches_ptt())
+                || (self.should_suppress_single_translate_key(key) && self.matches_translate());
             return self.record_down_outcome(key, None, suppress);
         }
 
@@ -564,6 +614,14 @@ impl HookStateMachine {
             self.wait_toggle_release = false;
         }
         let suppress_event = self.suppressed_keys.remove(&key);
+
+        if self.session_state == HookSessionState::TranslateHeld && !self.matches_translate() {
+            self.session_state = HookSessionState::Idle;
+            return HookOutcome {
+                action: Some(HookAction::StopTranslate),
+                suppress_event,
+            };
+        }
 
         if self.session_state == HookSessionState::PttHeld && !self.matches_ptt() {
             self.session_state = HookSessionState::Idle;
@@ -585,6 +643,7 @@ pub struct HotkeyController {
     active_trigger: Mutex<ActiveTrigger>,
     registered_ptt: Mutex<Option<String>>,
     registered_toggle: Mutex<Option<String>>,
+    registered_translate: Mutex<Option<String>>,
     hook_state: Arc<Mutex<HookStateMachine>>,
     #[cfg(windows)]
     hook_started: Mutex<bool>,
@@ -596,7 +655,8 @@ impl Default for HotkeyController {
             active_trigger: Mutex::new(ActiveTrigger::None),
             registered_ptt: Mutex::new(None),
             registered_toggle: Mutex::new(None),
-            hook_state: Arc::new(Mutex::new(HookStateMachine::new(None, None))),
+            registered_translate: Mutex::new(None),
+            hook_state: Arc::new(Mutex::new(HookStateMachine::with_translate(None, None, None))),
             #[cfg(windows)]
             hook_started: Mutex::new(false),
         }
@@ -705,6 +765,24 @@ fn dispatch_hook_action(app_handle: &AppHandle, action: HookAction) {
         HookAction::StopPtt => {
             if ctrl.active_trigger() == ActiveTrigger::PushToTalk {
                 ctrl.clear_if_matches(ActiveTrigger::PushToTalk);
+                let handle = app_handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    crate::hotkey_stop_dictation(handle).await;
+                });
+            }
+        }
+        HookAction::StartTranslate => {
+            if ctrl.active_trigger() == ActiveTrigger::None {
+                ctrl.set_active_trigger(ActiveTrigger::Translate);
+                let handle = app_handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    crate::hotkey_start_dictation(handle, ActiveTrigger::Translate).await;
+                });
+            }
+        }
+        HookAction::StopTranslate => {
+            if ctrl.active_trigger() == ActiveTrigger::Translate {
+                ctrl.clear_if_matches(ActiveTrigger::Translate);
                 let handle = app_handle.clone();
                 tauri::async_runtime::spawn(async move {
                     crate::hotkey_stop_dictation(handle).await;
@@ -891,18 +969,27 @@ mod win_hook {
 pub fn sync_shortcuts(app: &AppHandle, config: &AppConfig) -> Result<(), String> {
     let ptt_parsed = parse_shortcut(&config.push_to_talk_shortcut)?;
     let toggle_parsed = parse_shortcut(&config.toggle_shortcut)?;
+    let translate_parsed = parse_shortcut(&config.translate_shortcut)?;
 
-    if ptt_parsed.canonical.eq_ignore_ascii_case(&toggle_parsed.canonical) {
-        return Err("Push-to-Talk and Hands-Free hotkeys must be different".into());
+    if ptt_parsed.canonical.eq_ignore_ascii_case(&toggle_parsed.canonical)
+        || ptt_parsed.canonical.eq_ignore_ascii_case(&translate_parsed.canonical)
+        || toggle_parsed.canonical.eq_ignore_ascii_case(&translate_parsed.canonical)
+    {
+        return Err("Push-to-Talk, Hands-Free, and Translate hotkeys must be different".into());
     }
 
     let ctrl = app.state::<HotkeyController>();
     {
         let mut hs = ctrl.hook_state.lock().unwrap();
-        hs.update_shortcuts(Some(ptt_parsed.clone()), Some(toggle_parsed.clone()));
+        hs.update_all_shortcuts(
+            Some(ptt_parsed.clone()),
+            Some(toggle_parsed.clone()),
+            Some(translate_parsed.clone()),
+        );
     }
     *ctrl.registered_ptt.lock().unwrap() = Some(ptt_parsed.canonical.clone());
     *ctrl.registered_toggle.lock().unwrap() = Some(toggle_parsed.canonical.clone());
+    *ctrl.registered_translate.lock().unwrap() = Some(translate_parsed.canonical.clone());
 
     #[cfg(windows)]
     {
@@ -1122,5 +1209,37 @@ mod tests {
         // Subsequent non-suppressed keyup passes through normally
         let rctrl_up = sm.on_key_event(PhysicalKey::RightCtrl, false, t0 + Duration::from_millis(300));
         assert!(!rctrl_up.suppress_event);
+    }
+
+    #[test]
+    fn left_alt_translate_hold_and_release_coexists_with_ptt() {
+        let ptt = parse_shortcut("Right Alt").unwrap();
+        let toggle = parse_shortcut("Right Ctrl+Right Alt").unwrap();
+        let translate = parse_shortcut("Left Alt").unwrap();
+        let mut sm = HookStateMachine::with_translate(Some(ptt), Some(toggle), Some(translate));
+        let t0 = Instant::now();
+
+        // Hold Left Alt -> StartTranslate & suppressed so Windows menu bar does not grab focus
+        let down = sm.on_key_event(PhysicalKey::LeftAlt, true, t0);
+        assert_eq!(down.action, Some(HookAction::StartTranslate));
+        assert!(down.suppress_event);
+
+        // OS key-repeat while held -> ignored, still suppressed
+        let rep = sm.on_key_event(PhysicalKey::LeftAlt, true, t0 + Duration::from_millis(80));
+        assert_eq!(rep.action, None);
+        assert!(rep.suppress_event);
+
+        // Release Left Alt -> StopTranslate & suppressed
+        let up = sm.on_key_event(PhysicalKey::LeftAlt, false, t0 + Duration::from_millis(900));
+        assert_eq!(up.action, Some(HookAction::StopTranslate));
+        assert!(up.suppress_event);
+
+        // Right Alt PTT still works independently right after
+        let ptt_down = sm.on_key_event(PhysicalKey::RightAlt, true, t0 + Duration::from_secs(2));
+        assert_eq!(ptt_down.action, Some(HookAction::StartPtt));
+        assert!(ptt_down.suppress_event);
+        let ptt_up = sm.on_key_event(PhysicalKey::RightAlt, false, t0 + Duration::from_secs(3));
+        assert_eq!(ptt_up.action, Some(HookAction::StopPtt));
+        assert!(ptt_up.suppress_event);
     }
 }

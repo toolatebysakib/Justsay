@@ -202,7 +202,7 @@ impl Default for AppConfig {
             bangla_phonetic_enabled: true,
             hydrogen_vocab: HydrogenVocabConfig::default(),
             vault_dir: None,
-            translate_shortcut: "Shift+Right Alt".to_string(),
+            translate_shortcut: "Left Alt".to_string(),
             translate_target_language: "English".to_string(),
             has_seen_onboarding: false,
         }
