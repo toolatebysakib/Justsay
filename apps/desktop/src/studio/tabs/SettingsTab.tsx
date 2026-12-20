@@ -177,7 +177,9 @@ export function SettingsTab({
   onUpdateConfig,
   onToast,
 }: SettingsTabProps) {
-  const [recordingTarget, setRecordingTarget] = useState<'ptt' | 'toggle' | null>(null);
+  const [recordingTarget, setRecordingTarget] = useState<
+    'ptt' | 'toggle' | 'translate' | null
+  >(null);
   const [livePreviewTokens, setLivePreviewTokens] = useState<string>('');
   const [refreshingMics, setRefreshingMics] = useState(false);
   const [devOpen, setDevOpen] = useState(false);
@@ -195,21 +197,27 @@ export function SettingsTab({
   }, []);
 
   const commitCapturedShortcut = useCallback(
-    async (target: 'ptt' | 'toggle', shortcut: string) => {
+    async (target: 'ptt' | 'toggle' | 'translate', shortcut: string) => {
       stopRecording();
       if (!shortcut) return;
 
-      const otherShortcut =
-        target === 'ptt' ? config.toggleShortcut : config.pushToTalkShortcut;
-      if (shortcut.toLowerCase() === otherShortcut.trim().toLowerCase()) {
-        onToast('Push-to-Talk and Hands-Free hotkeys must be different.', 'error');
+      const norm = shortcut.trim().toLowerCase();
+      const existing: Array<{ id: 'ptt' | 'toggle' | 'translate'; value: string }> = [
+        { id: 'ptt', value: config.pushToTalkShortcut },
+        { id: 'toggle', value: config.toggleShortcut },
+        { id: 'translate', value: config.translateShortcut ?? 'Shift+Right Alt' },
+      ];
+      if (existing.some((item) => item.id !== target && item.value.trim().toLowerCase() === norm)) {
+        onToast('Push-to-Talk, Hands-Free, and Translate hotkeys must be different.', 'error');
         return;
       }
 
       if (target === 'ptt') {
         await onUpdateConfig({ ...config, pushToTalkShortcut: shortcut });
-      } else {
+      } else if (target === 'toggle') {
         await onUpdateConfig({ ...config, toggleShortcut: shortcut });
+      } else {
+        await onUpdateConfig({ ...config, translateShortcut: shortcut });
       }
     },
     [config, onToast, onUpdateConfig, stopRecording]
@@ -406,6 +414,43 @@ export function SettingsTab({
             )}
           </div>
         </div>
+
+        <div className="switch-row">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 9 }}>
+            <Languages size={14} color="var(--ink-secondary)" />
+            <span className="switch-label">Translate</span>
+          </div>
+          <div className="hotkey-actions">
+            <button
+              type="button"
+              className={`hotkey-capture-btn ${recordingTarget === 'translate' ? 'recording' : ''}`}
+              onClick={() =>
+                setRecordingTarget((cur) => (cur === 'translate' ? null : 'translate'))
+              }
+              aria-label="Set Translate shortcut"
+            >
+              {recordingTarget === 'translate'
+                ? livePreviewTokens || 'Press keys…'
+                : config.translateShortcut ?? 'Shift+Right Alt'}
+            </button>
+            {(config.translateShortcut ?? 'Shift+Right Alt') !== 'Shift+Right Alt' && (
+              <button
+                type="button"
+                className="btn btn-xs btn-ghost"
+                title="Reset to Shift+Right Alt"
+                aria-label="Reset Translate to Shift+Right Alt"
+                onClick={() =>
+                  void onUpdateConfig({
+                    ...config,
+                    translateShortcut: 'Shift+Right Alt',
+                  })
+                }
+              >
+                <RotateCcw size={12} />
+              </button>
+            )}
+          </div>
+        </div>
       </section>
 
       {/* Dictation Formatting & Microphone */}
@@ -474,57 +519,36 @@ export function SettingsTab({
         </div>
       </section>
 
-      {/* Live Translate Hotkey & Target Language */}
+      {/* Translate Target Language */}
       <section className="card card-compact">
-        <div className="setting-grid">
-          <div className="field">
-            <span className="field-label" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-              <Languages size={13} />
-              Translate Hotkey
-            </span>
-            <select
-              className="select"
-              value={config.translateShortcut ?? 'Shift+Right Alt'}
-              aria-label="Translate hotkey preset"
-              onChange={(e) =>
-                void onUpdateConfig({
-                  ...config,
-                  translateShortcut: e.target.value,
-                })
-              }
-            >
-              <option value="Shift+Right Alt">Shift + Right Alt</option>
-              <option value="Win+Right Alt">Win + Right Alt</option>
-              <option value="Ctrl+Shift+Alt">Ctrl + Shift + Alt</option>
-              <option value="Right Shift+Right Alt">Right Shift + Right Alt</option>
-            </select>
+        <div className="switch-row" style={{ marginBottom: 0 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 9 }}>
+            <Languages size={14} color="var(--ink-secondary)" />
+            <span className="switch-label">Translate To</span>
           </div>
-
-          <div className="field">
-            <span className="field-label">Translate To</span>
-            <select
-              className="select"
-              value={config.translateTargetLanguage ?? 'English'}
-              aria-label="Translate target language"
-              onChange={(e) =>
-                void onUpdateConfig({
-                  ...config,
-                  translateTargetLanguage: e.target.value,
-                })
-              }
-            >
-              <option value="English">English</option>
-              <option value="Bangla">Bangla</option>
-              <option value="Hindi">Hindi</option>
-              <option value="Urdu">Urdu</option>
-              <option value="Arabic">Arabic</option>
-              <option value="Spanish">Spanish</option>
-              <option value="French">French</option>
-              <option value="German">German</option>
-              <option value="Japanese">Japanese</option>
-              <option value="Chinese">Chinese</option>
-            </select>
-          </div>
+          <select
+            className="select"
+            style={{ width: 170 }}
+            value={config.translateTargetLanguage ?? 'English'}
+            aria-label="Translate target language"
+            onChange={(e) =>
+              void onUpdateConfig({
+                ...config,
+                translateTargetLanguage: e.target.value,
+              })
+            }
+          >
+            <option value="English">English</option>
+            <option value="Bangla">Bangla</option>
+            <option value="Hindi">Hindi</option>
+            <option value="Urdu">Urdu</option>
+            <option value="Arabic">Arabic</option>
+            <option value="Spanish">Spanish</option>
+            <option value="French">French</option>
+            <option value="German">German</option>
+            <option value="Japanese">Japanese</option>
+            <option value="Chinese">Chinese</option>
+          </select>
         </div>
       </section>
 
