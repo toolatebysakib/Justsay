@@ -31,3 +31,5 @@ vault/
 Thumbs.db
 .vscode/
 .idea/
+
+.wrangler/
