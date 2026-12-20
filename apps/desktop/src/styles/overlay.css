@@ -387,41 +387,122 @@ body,
   display: block;
 }
 
-/* Minimal Processing Orbs */
-.hud-dots {
-  position: relative;
-  z-index: 1;
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
+/* Sleek Optical Liquid Glass Processing Indicator (arc ring + animated glyph + glide runner) */
+.hud-pill.state-processing::after,
+.hud-pill.state-connecting::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    105deg,
+    transparent 25%,
+    rgba(255, 255, 255, 0.28) 50%,
+    transparent 75%
+  );
+  transform: translateX(-120%);
+  animation: glass-sweep 1.55s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  pointer-events: none;
+  z-index: 2;
 }
 
-.hud-dot {
-  width: 5px;
-  height: 5px;
+.hud-proc {
+  position: relative;
+  z-index: 3;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.hud-proc-orb {
+  position: relative;
+  width: 18px;
+  height: 18px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.hud-proc-ring {
+  position: absolute;
+  inset: 0;
+  width: 18px;
+  height: 18px;
+  animation: orb-spin 0.9s linear infinite;
+}
+
+.hud-proc-glyph {
+  position: relative;
+  z-index: 1;
+  opacity: 0.95;
+  animation: glyph-pulse 1.3s ease-in-out infinite;
+}
+
+.hud-pill.is-translating .hud-proc-ring,
+.hud-pill.is-translating .hud-proc-glyph {
+  color: #93c5fd;
+}
+
+.hud-proc-track {
+  position: relative;
+  width: 28px;
+  height: 2.5px;
+  border-radius: 9999px;
+  background: rgba(255, 255, 255, 0.2);
+  overflow: hidden;
+}
+
+.hud-pill.style-crystal_eq .hud-proc-track {
+  background: rgba(15, 23, 42, 0.14);
+}
+
+.hud-proc-runner {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 52%;
   border-radius: 9999px;
   background: currentColor;
   opacity: 0.9;
-  animation: liquid-orb 1.05s cubic-bezier(0.45, 0, 0.55, 1) infinite;
+  animation: track-glide 1.15s cubic-bezier(0.45, 0, 0.55, 1) infinite;
 }
 
-.hud-dot:nth-child(2) {
-  animation-delay: 140ms;
+.hud-pill.is-translating .hud-proc-runner {
+  background: linear-gradient(90deg, #60a5fa, #a5b4fc);
 }
 
-.hud-dot:nth-child(3) {
-  animation-delay: 280ms;
+@keyframes orb-spin {
+  to {
+    transform: rotate(360deg);
+  }
 }
 
-@keyframes liquid-orb {
+@keyframes glyph-pulse {
   0%,
   100% {
-    opacity: 0.35;
-    transform: translateY(1px) scale(0.76);
+    opacity: 0.65;
+    transform: scale(0.92);
   }
   50% {
     opacity: 1;
-    transform: translateY(-2px) scale(1.1);
+    transform: scale(1.08);
+  }
+}
+
+@keyframes track-glide {
+  0% {
+    transform: translateX(-110%);
+  }
+  100% {
+    transform: translateX(220%);
+  }
+}
+
+@keyframes glass-sweep {
+  0% {
+    transform: translateX(-120%);
+  }
+  100% {
+    transform: translateX(120%);
   }
 }
 

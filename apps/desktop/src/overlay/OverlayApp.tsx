@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { AlertCircle, Check, Languages } from 'lucide-react';
+import { AlertCircle, Check, Languages, Sparkles } from 'lucide-react';
 import { HUD_DESIGNS } from '../components/HudDesignPicker';
 import { WaveformCanvas } from '../components/WaveformCanvas';
 import { buildLiquidGlassDisplacementMap } from '../lib/liquidGlass';
@@ -169,11 +169,33 @@ export function OverlayApp() {
         )}
 
         {isProcessing && (
-          <div className="hud-dots" aria-hidden="true">
-            {isTranslating && <Languages size={12} strokeWidth={2.2} className="hud-translate-icon" />}
-            <span className="hud-dot" />
-            <span className="hud-dot" />
-            <span className="hud-dot" />
+          <div className="hud-proc" aria-hidden="true">
+            <span className="hud-proc-orb">
+              <svg className="hud-proc-ring" viewBox="0 0 20 20" fill="none">
+                <circle
+                  cx="10"
+                  cy="10"
+                  r="7.5"
+                  stroke="currentColor"
+                  strokeOpacity="0.18"
+                  strokeWidth="1.8"
+                />
+                <path
+                  d="M10 2.5a7.5 7.5 0 0 1 7.5 7.5"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                />
+              </svg>
+              {isTranslating ? (
+                <Languages size={9} strokeWidth={2.4} className="hud-proc-glyph" />
+              ) : (
+                <Sparkles size={9} strokeWidth={2.4} className="hud-proc-glyph" />
+              )}
+            </span>
+            <span className="hud-proc-track">
+              <span className="hud-proc-runner" />
+            </span>
           </div>
         )}
 
