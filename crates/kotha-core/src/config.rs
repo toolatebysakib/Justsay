@@ -3,6 +3,7 @@ use std::path::Path;
 
 use crate::error::Result;
 use crate::protocol::{TranscriptionMode, VadMode, MAX_CUSTOM_VOCABULARY};
+use crate::storage;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -283,7 +284,14 @@ impl AppConfig {
             return Ok(Self::default());
         }
         let raw = std::fs::read_to_string(path)?;
-        let mut cfg: Self = serde_json::from_str(&raw)?;
+        let mut cfg: Self = match serde_json::from_str(&raw) {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                tracing::warn!("Settings file is unreadable ({e}); starting with defaults");
+                storage::set_aside_corrupt(path);
+                return Ok(Self::default());
+            }
+        };
         if cfg.schema_version < 3 {
             cfg.migrate_v2_to_v3();
         }
@@ -337,14 +345,10 @@ impl AppConfig {
     }
 
     pub fn save_to_file(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
         let mut clone = self.clone();
         clone.sanitize();
         let data = serde_json::to_string_pretty(&clone)?;
-        std::fs::write(path, data)?;
-        Ok(())
+        storage::write_atomic(path, data.as_bytes())
     }
 
     pub fn sanitize(&mut self) {
@@ -403,34 +407,49 @@ impl AppConfig {
             if out.eq_ignore_ascii_case(trig) {
                 return repl.to_string();
             }
-            // Case-insensitive exact phrase replacement when surrounded by boundaries
-            let lower_out = out.to_lowercase();
-            let lower_trig = trig.to_lowercase();
-            if let Some(idx) = lower_out.find(&lower_trig) {
-                let end = idx + lower_trig.len();
-                let before_ok = idx == 0
-                    || !out[..idx]
-                        .chars()
-                        .next_back()
-                        .map(|c| c.is_alphanumeric())
-                        .unwrap_or(false);
-                let after_ok = end == out.len()
-                    || !out[end..]
-                        .chars()
-                        .next()
-                        .map(|c| c.is_alphanumeric())
-                        .unwrap_or(false);
-                if before_ok && after_ok {
-                    let mut next = String::with_capacity(out.len() + repl.len());
-                    next.push_str(&out[..idx]);
-                    next.push_str(repl);
-                    next.push_str(&out[end..]);
-                    out = next;
-                }
-            }
+            out = replace_phrase(&out, trig, repl);
         }
         out
     }
+}
+
+/// Replaces every whole-phrase, case-insensitive occurrence of `phrase` in `text`.
+///
+/// Compares character by character instead of searching a lowercased copy: lowercasing
+/// can change the byte length ("İ" grows), which made the old offsets point at the
+/// wrong place or panic in the middle of a character.
+fn replace_phrase(text: &str, phrase: &str, replacement: &str) -> String {
+    let match_len = |rest: &str| -> Option<usize> {
+        let mut rest_chars = rest.char_indices();
+        for want in phrase.chars() {
+            let (_, got) = rest_chars.next()?;
+            if got != want && !got.to_lowercase().eq(want.to_lowercase()) {
+                return None;
+            }
+        }
+        Some(rest_chars.next().map_or(rest.len(), |(idx, _)| idx))
+    };
+
+    let mut out = String::with_capacity(text.len());
+    let mut prev: Option<char> = None;
+    let mut pos = 0;
+    while let Some(current) = text[pos..].chars().next() {
+        let starts_word = !prev.is_some_and(char::is_alphanumeric);
+        if let Some(len) = starts_word.then(|| match_len(&text[pos..])).flatten() {
+            let end = pos + len;
+            let ends_word = !text[end..].chars().next().is_some_and(char::is_alphanumeric);
+            if ends_word {
+                out.push_str(replacement);
+                prev = text[pos..end].chars().next_back();
+                pos = end;
+                continue;
+            }
+        }
+        out.push(current);
+        prev = Some(current);
+        pos += current.len_utf8();
+    }
+    out
 }
 
 pub fn default_data_dir() -> std::path::PathBuf {
@@ -470,6 +489,39 @@ mod tests {
             replacement: "hello@kotha.app".into(),
         }];
         assert_eq!(cfg.apply_snippets("Send to my email please"), "Send to hello@kotha.app please");
+    }
+
+    #[test]
+    fn snippets_replace_every_occurrence_and_only_whole_phrases() {
+        let mut cfg = AppConfig::default();
+        cfg.snippets = vec![TextSnippet {
+            trigger: "my email".into(),
+            replacement: "a@b.co".into(),
+        }];
+        assert_eq!(cfg.apply_snippets("my emails, My Email. my email"), "my emails, a@b.co. a@b.co");
+        assert_eq!(cfg.apply_snippets("MY EMAIL"), "a@b.co");
+    }
+
+    #[test]
+    fn snippets_survive_characters_whose_lowercase_is_longer() {
+        let mut cfg = AppConfig::default();
+        cfg.snippets = vec![TextSnippet {
+            trigger: "my email".into(),
+            replacement: "a@b.co".into(),
+        }];
+        assert_eq!(cfg.apply_snippets("İİ my email বাংলা"), "İİ a@b.co বাংলা");
+        assert_eq!(cfg.apply_snippets("আমার İ my emailক"), "আমার İ my emailক");
+    }
+
+    #[test]
+    fn corrupt_config_is_set_aside_and_defaults_are_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, "{ not json").unwrap();
+        let cfg = AppConfig::load_or_default(&path).unwrap();
+        assert_eq!(cfg.push_to_talk_shortcut, "Right Alt");
+        assert!(!path.exists());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]

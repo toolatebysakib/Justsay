@@ -5,6 +5,8 @@ pub mod hydrogen_vocab;
 pub mod key_pool;
 pub mod live_client;
 pub mod protocol;
+pub mod secrets;
+pub mod storage;
 
 pub use audio_vault::{
     build_wav_header, compute_pcm16_rms_dbfs, compute_pcm_levels, read_wav_pcm16, AudioVault,
