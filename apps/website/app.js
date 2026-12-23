@@ -95,7 +95,7 @@ function activateMode(mode) {
   segTabs.forEach((btn) => {
     const active = btn.dataset.mode === mode;
     btn.classList.toggle("active", active);
-    btn.setAttribute("aria-selected", String(active));
+    btn.setAttribute("aria-pressed", String(active));
   });
   trioCards.forEach((card) => {
     card.classList.toggle("active", card.dataset.card === mode);
@@ -118,8 +118,10 @@ const bgBtns = document.querySelectorAll(".bg-btn");
 
 styleChips.forEach((chip) => {
   chip.addEventListener("click", () => {
-    styleChips.forEach((c) => c.classList.remove("active"));
-    chip.classList.add("active");
+    styleChips.forEach((c) => {
+      c.classList.toggle("active", c === chip);
+      c.setAttribute("aria-pressed", String(c === chip));
+    });
     if (livePill) {
       livePill.className = `ui-pill pill-lg pill-real-glass pill-${chip.dataset.style} draggable-lens`;
     }
@@ -131,8 +133,10 @@ styleChips.forEach((chip) => {
 
 bgBtns.forEach((btn) => {
   btn.addEventListener("click", () => {
-    bgBtns.forEach((b) => b.classList.remove("active"));
-    btn.classList.add("active");
+    bgBtns.forEach((b) => {
+      b.classList.toggle("active", b === btn);
+      b.setAttribute("aria-pressed", String(b === btn));
+    });
     if (pillStage) {
       pillStage.classList.toggle("dark", btn.dataset.bg === "dark");
     }
@@ -159,6 +163,23 @@ if (livePill && pillStage) {
     const y = Math.max(36, Math.min(stageRect.height - 46, e.clientY - stageRect.top - offsetY));
     livePill.style.left = `${x}px`;
     livePill.style.top = `${y}px`;
+    announce(x, stageRect.width);
+  });
+
+  const announce = (x, width) => {
+    livePill.setAttribute("aria-valuenow", String(Math.round(((x - 76) / Math.max(1, width - 152)) * 100)));
+  };
+
+  livePill.addEventListener("keydown", (e) => {
+    const step = { ArrowLeft: -20, ArrowDown: -20, ArrowRight: 20, ArrowUp: 20 }[e.key];
+    if (!step) return;
+    e.preventDefault();
+    const stageRect = pillStage.getBoundingClientRect();
+    const pillRect = livePill.getBoundingClientRect();
+    const now = pillRect.left + pillRect.width / 2 - stageRect.left;
+    const x = Math.max(76, Math.min(stageRect.width - 76, now + step));
+    livePill.style.left = `${x}px`;
+    announce(x, stageRect.width);
   });
 
   const endDrag = () => {

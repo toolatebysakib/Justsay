@@ -3,22 +3,35 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>justsay — Voice Dictation for Windows</title>
+    <title>justsay: voice typing for Windows</title>
     <meta
       name="description"
-      content="Speak naturally and type everywhere on Windows with justsay. Real-time Gemini Live voice dictation with an Apple-minimal Liquid Glass floating pill. Free and open source."
+      content="Hold a key, speak, and your words are typed into the app you are using. Free, open source voice typing for Windows that runs on your own Google Gemini API key."
     />
     <meta name="theme-color" content="#2563EB" />
+    <link rel="canonical" href="https://justsay.sakibulhasan.bd/" />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="justsay" />
+    <meta property="og:url" content="https://justsay.sakibulhasan.bd/" />
+    <meta property="og:title" content="justsay: voice typing for Windows" />
+    <meta property="og:description" content="Hold a key, speak, and your words are typed into the app you are using. Free, open source voice typing for Windows that runs on your own Google Gemini API key." />
+    <meta property="og:image" content="https://justsay.sakibulhasan.bd/og.png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:image:alt" content="justsay: hold Right Alt, speak, release" />
+    <meta name="twitter:card" content="summary_large_image" />
     <link rel="icon" type="image/png" href="./app-icon.png" />
+    <link rel="apple-touch-icon" href="./app-icon.png" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
       href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap"
       rel="stylesheet"
     />
-    <link rel="stylesheet" href="./styles.css?v=4" />
+    <link rel="stylesheet" href="./styles.css?v=5" />
   </head>
   <body>
+    <a class="skip-link" href="#guide">Skip to the setup guide</a>
     <main>
       <!-- ========== HERO (BLUE ATMOSPHERIC CANVAS) ========== -->
       <div class="hero-shell">
@@ -39,8 +52,8 @@
 
             <nav class="nav-links" aria-label="Primary navigation">
               <a href="#features">Features</a>
-              <a href="#pills">Liquid Glass</a>
-              <a href="#keys">Privacy</a>
+              <a href="#guide">Setup</a>
+              <a href="#privacy">Privacy</a>
               <a href="#download">Download</a>
               <a href="#feedback">Feedback</a>
             </nav>
@@ -60,13 +73,11 @@
 
           <div class="hero-copy">
             <h1 class="hero-title">
-              Speak Naturally, Type<br />
-              Everywhere with
-              <span class="inline-chip" aria-hidden="true">
-                <img src="./app-icon.png" alt="" width="28" height="28" />
-              </span>
-              justsay
+              Speak, and it types<br />
+              in the app you are using
             </h1>
+
+            <p class="hero-sub">Voice typing for Windows 64-bit. Free and open source. You need your own Google Gemini API key.</p>
 
             <div class="hero-cta-pill">
               <a
@@ -84,7 +95,7 @@
                 data-dl="win-portable"
                 href="https://pub-b4dcd918284748bf8a7d4114819cbf00.r2.dev/Justsay-v2.4.0-Portable-x64.exe"
               >
-                Portable .exe
+                Portable version
               </a>
             </div>
           </div>
@@ -102,16 +113,16 @@
                   </svg>
                 </span>
                 <div>
-                  <div class="mini-title">Instant Hotkeys</div>
-                  <div class="mini-sub">Global Windows control</div>
+                  <div class="mini-title">Shortcuts</div>
+                  <div class="mini-sub">Work in any window</div>
                 </div>
               </div>
               <div class="hotkey-row">
-                <span class="hotkey-label">Push to Talk</span>
+                <span class="hotkey-label">Hold to talk</span>
                 <kbd>Right Alt</kbd>
               </div>
               <div class="hotkey-row">
-                <span class="hotkey-label">Hands-Free</span>
+                <span class="hotkey-label">Hands-free</span>
                 <span class="kbd-pair"><kbd>R Ctrl</kbd>+<kbd>R Alt</kbd></span>
               </div>
               <div class="mini-pill-bar">
@@ -119,12 +130,12 @@
                   <span class="ui-pill-dot"></span>
                   <span class="ui-wave"><i></i><i></i><i></i><i></i><i></i></span>
                 </div>
-                <span class="mini-pill-tag">Liquid Glass</span>
+                <span class="mini-pill-tag">Listening</span>
               </div>
             </div>
 
             <!-- Center Main Card: Real justsay Studio App Mockup -->
-            <div class="stage-card stage-center">
+            <div class="stage-card stage-center" role="img" aria-label="Drawing of the justsay window with example text">
               <div class="studio-mock">
                 <aside class="studio-side">
                   <div class="studio-brand">
@@ -150,28 +161,13 @@
                 </aside>
 
                 <div class="studio-main">
-                  <div class="studio-stats">
-                    <div class="stat-box">
-                      <div class="stat-lbl">Words Dictated</div>
-                      <div class="stat-val">12,480</div>
-                    </div>
-                    <div class="stat-box">
-                      <div class="stat-lbl">Avg RTT</div>
-                      <div class="stat-val">410ms</div>
-                    </div>
-                    <div class="stat-box">
-                      <div class="stat-lbl">Vault</div>
-                      <div class="stat-val">18m</div>
-                    </div>
-                  </div>
-
                   <div class="studio-pad">
                     <div class="pad-head">
-                      <span>Live Detection Pad</span>
+                      <span>Example</span>
                       <span class="mode-badge">Smart</span>
                     </div>
                     <div class="pad-text">
-                      “Hey Sakib, let’s ship the new Liquid Glass pill tonight and keep the UI ultra minimal.”
+                      “Can we move the meeting to Thursday at four? I will send the notes tonight.”
                     </div>
                     <div class="pad-foot">
                       <span class="pad-live-wave"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span>
@@ -192,20 +188,20 @@
                 </span>
                 <div>
                   <div class="mini-title">Audio Vault</div>
-                  <div class="mini-sub">Never lose a word</div>
+                  <div class="mini-sub">Recordings on your PC</div>
                 </div>
               </div>
               <div class="hotkey-row">
-                <span class="hotkey-label">Sound Cues</span>
-                <span class="mini-pill-tag">Minimal Bubbly</span>
+                <span class="hotkey-label">Listen again</span>
+                <span class="mini-pill-tag">Play or copy</span>
               </div>
               <div class="hotkey-row">
-                <span class="hotkey-label">Auto-Startup</span>
-                <span class="mini-pill-tag">System Tray</span>
+                <span class="hotkey-label">Not right?</span>
+                <span class="mini-pill-tag">Transcribe again</span>
               </div>
               <div class="hotkey-row">
-                <span class="hotkey-label">Outer Glow</span>
-                <span class="mini-pill-tag">None (Clean)</span>
+                <span class="hotkey-label">Kept for</span>
+                <span class="mini-pill-tag">30 days by default</span>
               </div>
             </div>
           </div>
@@ -215,7 +211,7 @@
       <!-- ========== WORKS INSIDE EVERY APP ========== -->
       <section class="apps-strip">
         <p class="apps-heading">
-          Works Seamlessly Across <strong>Every Windows App</strong>
+          Pastes into the text box you are using, <strong>for example in</strong>
         </p>
         <div class="apps-row">
           <span class="app-chip"><span class="chip-dot wa"></span>WhatsApp</span>
@@ -233,15 +229,14 @@
       <section id="features" class="section">
         <div class="container center-head">
           <h2>
-            Built to Feel Effortless on<br />
-            <span class="text-blue">Windows Desktop</span>
+            What it <span class="text-blue">does</span>
           </h2>
-          <p>Switch between the three core workflows inside justsay.</p>
+          <p>Three parts: starting a dictation, how the text is written, and what is saved.</p>
 
-          <div class="seg-tabs" role="tablist" aria-label="Product modes">
-            <button class="seg-tab" data-mode="hotkeys" role="tab" aria-selected="false">Hotkeys &amp; Tray</button>
-            <button class="seg-tab active" data-mode="smart" role="tab" aria-selected="true">Smart &amp; Verbatim</button>
-            <button class="seg-tab" data-mode="vault" role="tab" aria-selected="false">Vault &amp; Dictionary</button>
+          <div class="seg-tabs" role="group" aria-label="Highlight a feature">
+            <button class="seg-tab" data-mode="hotkeys" aria-pressed="false">Hotkeys &amp; Tray</button>
+            <button class="seg-tab active" data-mode="smart" aria-pressed="true">Smart &amp; Verbatim</button>
+            <button class="seg-tab" data-mode="vault" aria-pressed="false">Vault &amp; Dictionary</button>
           </div>
         </div>
 
@@ -254,10 +249,10 @@
             </div>
             <h3>Hotkeys &amp; Tray</h3>
             <p>
-              Runs quietly in your system tray with Launch at Startup. Hold <code>Right Alt</code> to talk or tap <code>Right Ctrl + Right Alt</code> for hands-free dictation.
+              Hold <code>Right Alt</code> to talk, or press <code>Right Ctrl + Right Alt</code> to dictate hands-free. It sits in the system tray and can start with Windows.
             </p>
             <div class="trio-foot">
-              <span>NSIS &amp; Portable</span>
+              <span>Installer or portable</span>
               <a href="#download" class="trio-link">Download →</a>
             </div>
           </article>
@@ -270,11 +265,11 @@
             </div>
             <h3>Smart &amp; Verbatim</h3>
             <p>
-              Powered by real-time Gemini Live. Smart mode cleans filler words and adds crisp punctuation automatically; Verbatim keeps every exact word you say.
+              Smart mode leaves out filler words and adds punctuation. Verbatim mode writes what you said as you said it. The text comes from Google’s Gemini Live.
             </p>
             <div class="trio-foot">
               <span>Bangla + English</span>
-              <a href="#pills" class="trio-link">See Pill →</a>
+              <a href="#pills" class="trio-link">See the pill →</a>
             </div>
           </article>
 
@@ -287,13 +282,54 @@
             </div>
             <h3>Vault &amp; Dictionary</h3>
             <p>
-              Saves recordings locally with real Windows app icons so long sessions are never lost, plus collapsible Custom Vocabulary and Snippets.
+              Recordings are saved on your PC so you can play, copy or transcribe them again. Add names and words it should know, and snippets that expand as you speak.
             </p>
             <div class="trio-foot">
-              <span>100% Local Vault</span>
-              <a href="#download" class="trio-link">Get App →</a>
+              <span>Saved on your PC</span>
+              <a href="#download" class="trio-link">Download →</a>
             </div>
           </article>
+        </div>
+      </section>
+
+      <!-- ========== SETUP GUIDE ========== -->
+      <section id="guide" class="section">
+        <div class="container center-head">
+          <h2>Set it up in <span class="text-blue">four steps</span></h2>
+          <p>You need a Windows PC, a microphone, an internet connection and a Google account.</p>
+        </div>
+        <div class="container guide-grid">
+          <ol class="guide-steps">
+            <li><strong>Install it.</strong> <a href="#download">Download the installer</a> and open it. The portable version runs without installing.</li>
+            <li><strong>Get an API key.</strong> Sign in to <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer">Google AI Studio</a> and create a key. Google sets the limits and any charges for it.</li>
+            <li><strong>Add the key.</strong> Open justsay, go to API Keys, paste the key and test it. You can add up to five. If one reaches its limit, the next is used.</li>
+            <li><strong>Try it.</strong> Click into any text box, hold <kbd>Right Alt</kbd>, speak, and let go.</li>
+          </ol>
+          <div class="guide-card">
+            <h3>Shortcuts</h3>
+            <dl class="keys-list">
+              <div><dt>Talk while held</dt><dd><kbd>Right Alt</kbd></dd></div>
+              <div><dt>Hands-free, on and off</dt><dd><kbd>Right Ctrl</kbd> + <kbd>Right Alt</kbd></dd></div>
+              <div><dt>Translate while held</dt><dd><kbd>Left Alt</kbd></dd></div>
+              <div><dt>Cancel a dictation</dt><dd><kbd>Esc</kbd></dd></div>
+            </dl>
+            <p>You can change the first three in Settings, and choose the language Translate writes in.</p>
+          </div>
+        </div>
+        <div class="container guide-help">
+          <h3>If something does not work</h3>
+          <details>
+            <summary>Alt+Tab stopped working</summary>
+            <p>In version 2.4.0 the Translate shortcut takes over the left Alt key. Open Settings and give Translate a different shortcut.</p>
+          </details>
+          <details>
+            <summary>The text did not appear</summary>
+            <p>Click into the text box first. If it still does not paste, try Ctrl+V, or copy the text from the Audio Vault. Windows does not let justsay type into apps that run as administrator.</p>
+          </details>
+          <details>
+            <summary>Nothing was transcribed</summary>
+            <p>Check that Windows allows desktop apps to use the microphone, then test your key under API Keys. The recording is in the Audio Vault, where you can transcribe it again.</p>
+          </details>
         </div>
       </section>
 
@@ -301,10 +337,9 @@
       <section id="pills" class="section section-soft">
         <div class="container center-head">
           <h2>
-            Real Liquid Glass Pill &amp;<br />
-            <span class="text-blue">Audio Vault</span> Built Right In
+            The floating <span class="text-blue">pill</span>
           </h2>
-          <p>The exact same Snell’s-law optical refraction &amp; rim lighting now runs inside the Windows floating pill — zero outer glow.</p>
+          <p>A small pill shows when justsay is listening. Click it to start or stop. There are 12 styles in the app; six are drawn here.</p>
         </div>
 
         <div class="container preview-stack">
@@ -315,32 +350,32 @@
                 <div class="lens-color-bar bar-2"></div>
                 <div class="lens-color-bar bar-3"></div>
                 <div class="lens-bg-words">
-                  <span>justsay · speak naturally</span>
-                  <strong>LIQUID GLASS OPTICS</strong>
-                  <span>Snell’s law refraction · η = 1.5 · Chromatic dispersion</span>
+                  <span>Your document</span>
+                  <strong>Text behind the pill</strong>
+                  <span>in the app you are using</span>
                 </div>
               </div>
 
               <div class="stage-bg-toggle">
-                <button type="button" class="bg-btn active" data-bg="light">Light Screen</button>
-                <button type="button" class="bg-btn" data-bg="dark">Dark Screen</button>
+                <button type="button" class="bg-btn active" data-bg="light" aria-pressed="true">Light screen</button>
+                <button type="button" class="bg-btn" data-bg="dark" aria-pressed="false">Dark screen</button>
               </div>
 
-              <div id="live-pill" class="ui-pill pill-lg pill-real-glass pill-minimal draggable-lens" role="slider" tabindex="0" aria-label="Draggable Liquid Glass pill lens">
+              <div id="live-pill" class="ui-pill pill-lg pill-real-glass pill-minimal draggable-lens" role="slider" tabindex="0" aria-label="Pill position" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50">
                 <span class="ui-pill-dot"></span>
                 <span class="ui-wave"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span>
               </div>
 
-              <div class="pill-caption" id="pill-caption">Drag the pill across the text to see real Snell’s-law refraction</div>
+              <div class="pill-caption" id="pill-caption">Drag the pill, or use the arrow keys</div>
             </div>
 
             <div class="pill-picker-row" role="group" aria-label="Pill style picker">
-              <button type="button" class="style-chip active" data-style="minimal" data-label="Clear Liquid Glass — Matches the Windows floating pill">Clear Glass</button>
-              <button type="button" class="style-chip" data-style="aura" data-label="Aura Tint — Refracted warm glass with lit rim">Aura Tint</button>
-              <button type="button" class="style-chip" data-style="prism" data-label="Prism Dispersion — Per-channel RGB edge bending">Prism</button>
-              <button type="button" class="style-chip" data-style="aurora" data-label="Aurora Glass — Emerald tint &amp; crisp meniscus rim">Aurora</button>
-              <button type="button" class="style-chip" data-style="ember" data-label="Ember Glass — Warm amber adaptive glass">Ember</button>
-              <button type="button" class="style-chip" data-style="crystal" data-label="Crystal Frost — Frosted light adaptive pill">Crystal</button>
+              <button type="button" class="style-chip active" aria-pressed="true" data-style="minimal" data-label="Clear glass">Clear Glass</button>
+              <button type="button" class="style-chip" aria-pressed="false" data-style="aura" data-label="Aura, a warm tint">Aura Tint</button>
+              <button type="button" class="style-chip" aria-pressed="false" data-style="prism" data-label="Prism, blue to violet">Prism</button>
+              <button type="button" class="style-chip" aria-pressed="false" data-style="aurora" data-label="Aurora, a green tint">Aurora</button>
+              <button type="button" class="style-chip" aria-pressed="false" data-style="ember" data-label="Ember, an amber tint">Ember</button>
+              <button type="button" class="style-chip" aria-pressed="false" data-style="crystal" data-label="Crystal, frosted white">Crystal</button>
             </div>
           </div>
 
@@ -351,7 +386,7 @@
               <span class="vault-time">3.4s</span>
             </div>
             <p class="vault-text">
-              Every dictation is saved locally inside your Audio Vault so even long 3-minute voice notes can be replayed, copied, or re-transcribed anytime.
+              Example of a saved dictation. If the text is wrong or the connection dropped, open the Audio Vault and transcribe the recording again.
             </p>
             <div class="vault-actions">
               <span class="icon-pill">Copy</span>
@@ -362,39 +397,38 @@
         </div>
       </section>
 
-      <!-- ========== 5-SLOT API KEY POOL ========== -->
-      <section id="keys" class="section">
+      <!-- ========== PRIVACY ========== -->
+      <section id="privacy" class="section">
+        <span id="keys"></span>
         <div class="container center-head">
-          <h2>
-            Your Keys, Your Privacy<br />
-            <span class="text-blue">Always</span>
-          </h2>
-          <p>Bring 1 to 5 free Google AI Studio keys. Automatic failover keeps dictation flowing with zero subscriptions.</p>
+          <h2>Where your <span class="text-blue">voice and keys</span> go</h2>
+          <p>This describes version 2.4.0, the version you can download here.</p>
         </div>
-
-        <div class="container key-hub">
-          <div class="hub-orbit orbit-left">
-            <div class="node-pill"><span class="node-dot"></span>Key 1 · Primary</div>
-            <div class="node-pill"><span class="node-dot"></span>Key 2 · Standby</div>
+        <div class="container privacy-grid">
+          <div class="privacy-card">
+            <h3>Sent to Google</h3>
+            <ul>
+              <li>Your voice, while you dictate. It is turned into text by Google’s Gemini API under your own key.</li>
+              <li>The text of a dictation, when you use Translate.</li>
+              <li>Recent transcripts, only if you turn on Auto-Learn English Words. It is off at first.</li>
+            </ul>
+            <p>Google’s <a href="https://ai.google.dev/gemini-api/terms" target="_blank" rel="noopener noreferrer">Gemini API terms</a> decide how it may use this, and they differ between free and paid use. Avoid dictating anything you would not send to Google.</p>
           </div>
-
-          <div class="hub-core">
-            <div class="hub-core-top">
-              <img src="./app-icon.png" alt="" width="24" height="24" />
-              <span>Gemini Live Engine</span>
-            </div>
-            <div class="hub-core-val">5 Slots</div>
-            <div class="hub-core-sub">Stored 100% locally on your device</div>
-            <div class="hub-core-tags">
-              <span>Zero Subscription</span>
-              <span>Auto Failover</span>
-            </div>
+          <div class="privacy-card">
+            <h3>Kept on your PC</h3>
+            <ul>
+              <li>Recordings and transcripts, for 30 days unless you change it in Settings. You can delete them at any time.</li>
+              <li>Your API keys, dictionary and settings.</li>
+            </ul>
+            <p>These files are not encrypted, and that includes your API keys. Anyone who can open your Windows account can read them.</p>
           </div>
-
-          <div class="hub-orbit orbit-right">
-            <div class="node-pill"><span class="node-dot"></span>Key 3 · Standby</div>
-            <div class="node-pill"><span class="node-dot"></span>Key 4 · Standby</div>
-            <div class="node-pill"><span class="node-dot"></span>Key 5 · Backup</div>
+          <div class="privacy-card">
+            <h3>Not sent to the developer</h3>
+            <ul>
+              <li>justsay has no account, and there is no justsay server between you and Google.</li>
+              <li>Your recordings, text and keys are not sent to the developer.</li>
+            </ul>
+            <p>The app loads its fonts from Google Fonts. You can <a href="https://github.com/toolatebysakib/Justsay" target="_blank" rel="noopener noreferrer">read the source code</a> to check.</p>
           </div>
         </div>
       </section>
@@ -408,7 +442,7 @@
               for Windows
             </h2>
             <p class="split-sub">
-              Free, open source, and rebuilt with the clear Liquid Glass floating pill. Current build: <span class="ver-tag">v2.4.0</span>
+              Free and open source, for 64-bit Windows. Current version: <span class="ver-tag">2.4.0</span>
             </p>
 
             <div class="dl-list">
@@ -418,8 +452,8 @@
                 href="https://pub-b4dcd918284748bf8a7d4114819cbf00.r2.dev/Justsay_2.4.0_x64-setup.exe"
               >
                 <div>
-                  <div class="dl-row-title">Windows Installer (.exe)</div>
-                  <div class="dl-row-sub">NSIS setup · Tray &amp; startup · 3.8 MB</div>
+                  <div class="dl-row-title">Installer (.exe)</div>
+                  <div class="dl-row-sub">Version 2.4.0 · 4.0 MB</div>
                 </div>
                 <span class="dl-row-btn primary">Download</span>
               </a>
@@ -430,8 +464,8 @@
                 href="https://pub-b4dcd918284748bf8a7d4114819cbf00.r2.dev/Justsay-v2.4.0-Portable-x64.exe"
               >
                 <div>
-                  <div class="dl-row-title">Windows Portable (.exe)</div>
-                  <div class="dl-row-sub">No install required · 15 MB</div>
+                  <div class="dl-row-title">Portable (.exe)</div>
+                  <div class="dl-row-sub">Version 2.4.0 · No install needed · 16.0 MB</div>
                 </div>
                 <span class="dl-row-btn">Download</span>
               </a>
@@ -443,10 +477,10 @@
                 rel="noopener noreferrer"
               >
                 <div>
-                  <div class="dl-row-title">Source Code (GitHub)</div>
-                  <div class="dl-row-sub">MIT License · Contribute or build yourself</div>
+                  <div class="dl-row-title">Source code (GitHub)</div>
+                  <div class="dl-row-sub">MIT License</div>
                 </div>
-                <span class="dl-row-btn">Open Repo →</span>
+                <span class="dl-row-btn">Open</span>
               </a>
             </div>
           </div>
@@ -457,8 +491,8 @@
               <div class="fb-head">
                 <img src="./app-icon.png" alt="" width="24" height="24" />
                 <div>
-                  <h3>Feedback &amp; Bug Reports</h3>
-                  <p>Complaints, bugs, or feature ideas go straight to GitHub.</p>
+                  <h3>Feedback and bug reports</h3>
+                  <p>This opens a draft on GitHub, where you post it yourself. Posts there are public and need a GitHub account.</p>
                 </div>
               </div>
 
@@ -476,7 +510,7 @@
                 <label class="fb-field">
                   <span>Area</span>
                   <select id="fb-platform" name="platform">
-                    <option value="Liquid Glass Pill">Liquid Glass Pill</option>
+                    <option value="Floating pill">Floating pill</option>
                     <option value="Dictation / Hotkeys">Dictation / Hotkeys</option>
                     <option value="Audio Vault">Audio Vault</option>
                     <option value="Other">Other</option>
@@ -495,7 +529,7 @@
               </label>
 
               <div class="fb-actions">
-                <button type="submit" class="fb-submit">Submit on GitHub</button>
+                <button type="submit" class="fb-submit">Continue on GitHub</button>
                 <a id="fb-email-btn" class="fb-email" href="mailto:realsakibulhasan@gmail.com?subject=justsay%20Feedback">Email Sakib</a>
               </div>
             </form>
@@ -521,6 +555,6 @@
     </footer>
 
     <svg id="liquid-glass-svg" width="0" height="0" style="position:absolute;pointer-events:none" aria-hidden="true"></svg>
-    <script src="./app.js?v=5"></script>
+    <script src="./app.js?v=6"></script>
   </body>
 </html>
