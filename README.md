@@ -11,6 +11,8 @@ Real-time multilingual voice dictation for **Windows** — inspired by Wispr Flo
 - **Global Hotkeys:**
   - **Push-to-Talk:** Hold `Right Alt`, speak, release to paste into the active text box (or copy to clipboard).
   - **Hands-Free Toggle:** Press `Right Ctrl + Right Alt` to start, press again to stop.
+  - **Translate:** Hold `Left Alt`, speak, release to paste the translation. `Alt+Tab` and other Alt shortcuts keep working.
+  - **Cancel:** Press `Esc` while dictating. The recording is discarded.
 - **Minimal Floating HUD Pill (No Outer Glow):**
   - Clean, compact **Liquid Glass** pill docked at the top center of your screen with **zero outer glow** — looks crisp on both pure white and dark screens.
   - Strictly click-only on the pill surface (never blocks surrounding screen clicks or hovers away).
@@ -25,7 +27,7 @@ Real-time multilingual voice dictation for **Windows** — inspired by Wispr Flo
 ## Quick Start
 
 ### Using the Windows Release
-1. Download `Justsay_2.4.0_x64-setup.exe` (or the portable `.exe`) from the releases page.
+1. Download `Justsay_2.4.0_x64-setup.exe` (or the portable `.exe`) from [justsay.sakibulhasan.bd](https://justsay.sakibulhasan.bd/#download).
 2. Open **Justsay**, go to **API Keys**, and paste your Google AI Studio API key(s).
 3. Hold `Right Alt` and speak — or press `Right Ctrl + Right Alt` for hands-free mode.
 
@@ -54,11 +56,18 @@ pnpm --dir apps/desktop tauri build --bundles nsis
 pnpm --dir apps/desktop tauri build --runner cargo-xwin --target x86_64-pc-windows-msvc --bundles nsis
 ```
 
+## Privacy
+
+- Your voice is streamed to Google's Gemini API under your own API key while you dictate. Google's terms for that key apply. There is no Justsay server in between.
+- Translate sends the transcript to Gemini as well. **Auto-Learn English Words** is off by default; when on, it sends recent transcripts to Gemini.
+- Recordings and transcripts are stored on your PC, for 30 days unless you change this in Settings. They are not encrypted.
+- On Windows, API keys are encrypted for your Windows account (DPAPI). Version 2.4.0 stored them as plain text in `keys.json`; they are encrypted the first time a newer version starts. After that, version 2.4.0 can no longer read them.
+
 ## Architecture
 
 | Path | Description |
 | --- | --- |
-| `crates/core/` | Shared Rust engine: config, key pool, Audio Vault, Gemini Live client, auto-learn vocabulary |
+| `crates/kotha-core/` | Shared Rust engine: config, key pool, Audio Vault, Gemini Live client, auto-learn vocabulary |
 | `apps/desktop/src/` | React + TypeScript Studio UI & floating Liquid Glass pill overlay |
 | `apps/desktop/src-tauri/` | Tauri 2 host, Win32 global hotkeys, direct text injection, real app icon extractor, embedded SFX |
 | `apps/website/` | Minimal landing page deployed at [justsay.sakibulhasan.bd](https://justsay.sakibulhasan.bd) |

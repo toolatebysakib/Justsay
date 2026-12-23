@@ -185,20 +185,25 @@ export function StudioApp() {
     };
   }, [applySnapshot, showToast]);
 
+  // Resolves to false when the app rejected the change; the old setting is shown again then.
   const handleUpdateConfig = useCallback(
     async (next: AppConfig) => {
+      const previous = config;
       setConfig(next);
       try {
         const saved = await saveConfig(next);
         setConfig(saved);
+        return true;
       } catch (err) {
+        setConfig(previous);
         showToast(
-          `Could not save config: ${err instanceof Error ? err.message : String(err)}`,
+          `Setting not saved: ${err instanceof Error ? err.message : String(err)}`,
           'error'
         );
+        return false;
       }
     },
-    [showToast]
+    [config, showToast]
   );
 
   const healthyCount = keyPool.slots.filter(
@@ -220,7 +225,7 @@ export function StudioApp() {
             <div className="brand-meta">
               <div className="brand-title-row">
                 <span className="brand-name">Justsay</span>
-                <span className="brand-version">v2.4</span>
+                <span className="brand-version">v{__APP_VERSION__}</span>
               </div>
               <div className="brand-byline">by Sakib</div>
             </div>
@@ -244,6 +249,7 @@ export function StudioApp() {
                   key={tab.id}
                   type="button"
                   className={`nav-item ${activeTab === tab.id ? 'active' : ''}`}
+                  aria-current={activeTab === tab.id ? 'page' : undefined}
                   onClick={() => setActiveTab(tab.id)}
                 >
                   <span className="nav-item-left">
@@ -269,8 +275,10 @@ export function StudioApp() {
                 key={mode}
                 type="button"
                 className={`theme-btn ${config.theme === mode ? 'active' : ''}`}
+                aria-pressed={config.theme === mode}
                 onClick={() => void handleUpdateConfig({ ...config, theme: mode })}
                 title={`Theme: ${label}`}
+                aria-label={`Theme: ${label}`}
               >
                 <Icon size={12} />
               </button>
@@ -283,7 +291,8 @@ export function StudioApp() {
             onClick={() =>
               void handleUpdateConfig({ ...config, transcriptionMode: nextMode })
             }
-            title={`${isOnline ? 'Online' : 'Offline'} · Click to switch formatting`}
+            title={`${isOnline ? 'Key added' : 'No API key yet'}. Click to switch formatting.`}
+            aria-label={`Formatting: ${config.transcriptionMode === 'SMART' ? 'Smart' : 'Verbatim'}. Click to switch.`}
           >
             <span className="status-mode-label">
               {config.transcriptionMode === 'SMART' ? 'Smart' : 'Verbatim'}

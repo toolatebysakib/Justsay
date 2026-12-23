@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   ArrowRight,
   ChevronDown,
@@ -13,7 +13,7 @@ import type { AppConfig, TextSnippet } from '../../lib/types';
 
 interface DictionaryTabProps {
   config: AppConfig;
-  onUpdateConfig: (next: AppConfig) => Promise<void>;
+  onUpdateConfig: (next: AppConfig) => Promise<boolean>;
   onToast: (msg: string, kind?: 'info' | 'error') => void;
 }
 
@@ -29,6 +29,43 @@ const QUICK_CHIPS = [
   'TypeScript',
   'Antigravity',
 ];
+
+/** Saves when the field is left or Enter is pressed, not on every keystroke. */
+function SnippetField({
+  value,
+  onCommit,
+  className,
+  label,
+}: {
+  value: string;
+  onCommit: (next: string) => void;
+  className: string;
+  label: string;
+}) {
+  const [draft, setDraft] = useState(value);
+  useEffect(() => setDraft(value), [value]);
+
+  const commit = () => {
+    const next = draft.trim();
+    if (!next) setDraft(value);
+    else if (next !== value) onCommit(next);
+  };
+
+  return (
+    <input
+      type="text"
+      className={className}
+      value={draft}
+      aria-label={label}
+      onChange={(e) => setDraft(e.target.value)}
+      onBlur={commit}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter') e.currentTarget.blur();
+        if (e.key === 'Escape') setDraft(value);
+      }}
+    />
+  );
+}
 
 export function DictionaryTab({
   config,
@@ -213,6 +250,13 @@ export function DictionaryTab({
           }}
         >
           <div className="vocab-cloud" style={{ marginTop: 0 }}>
+            {visibleVocab.length === 0 && (
+              <span className="field-help">
+                {vocabFilter.trim()
+                  ? 'No word matches this filter.'
+                  : 'No words yet. Add names and terms that are often misheard.'}
+              </span>
+            )}
             {visibleVocab.map((term) => (
               <span key={term} className="vocab-chip">
                 <span>{term}</span>
@@ -256,7 +300,12 @@ export function DictionaryTab({
         <div className="hydrogen-mini-row">
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <Sparkles size={14} strokeWidth={1.9} color="var(--accent-vermilion)" />
-            <span className="hydrogen-title">Auto-Learn English Words</span>
+            <div>
+              <span className="hydrogen-title">Auto-Learn English Words</span>
+              <div className="field-help">
+                Off by default. When on, recent transcripts are sent to Gemini to find names and terms.
+              </div>
+            </div>
           </div>
           <button
             type="button"
@@ -332,23 +381,18 @@ export function DictionaryTab({
             <div className="snippet-list">
               {shownSnippets.map((snip, idx) => (
                 <div key={idx} className="snippet-row">
-                  <input
-                    type="text"
+                  <SnippetField
                     className="input snippet-trigger-input"
+                    label="Snippet trigger phrase"
                     value={snip.trigger}
-                    aria-label="Snippet trigger phrase"
-                    onChange={(e) => void handleUpdateSnippet(idx, { trigger: e.target.value })}
+                    onCommit={(trigger) => void handleUpdateSnippet(idx, { trigger })}
                   />
                   <ArrowRight size={13} className="snippet-arrow" aria-hidden="true" />
-                  <input
-                    type="text"
+                  <SnippetField
                     className="input snippet-replacement-input"
+                    label="Snippet replacement text"
                     value={snip.replacement}
-                    aria-label="Snippet replacement text"
-                    placeholder="Replacement text…"
-                    onChange={(e) =>
-                      void handleUpdateSnippet(idx, { replacement: e.target.value })
-                    }
+                    onCommit={(replacement) => void handleUpdateSnippet(idx, { replacement })}
                   />
                   <button
                     type="button"

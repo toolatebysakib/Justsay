@@ -19,7 +19,41 @@ import {
   testAllApiKeys,
   testApiKeySlot,
 } from '../../lib/tauri';
-import type { ApiKeyPoolSnapshot, ApiKeyPublicInfo } from '../../lib/types';
+import type { ApiKeyPoolSnapshot, ApiKeyPublicInfo, KeyTestResult } from '../../lib/types';
+import { ConfirmButton } from '../../components/ConfirmButton';
+import { formatRelativeTime } from '../../lib/format';
+
+type KeyTone = 'ok' | 'warn' | 'bad' | 'none';
+
+/** One plain sentence about a key, so its state never depends on colour alone. */
+function describeKey(
+  slot: ApiKeyPublicInfo,
+  cooldownSecs: number,
+  lastTest: KeyTestResult | undefined
+): { tone: KeyTone; text: string } {
+  if (!slot.enabled) return { tone: 'none', text: 'Switched off. Not used for dictation.' };
+  if (slot.health === 'invalid') {
+    return { tone: 'bad', text: 'Google rejected this key. Clear it and paste a new one.' };
+  }
+  const error = slot.lastError ?? '';
+  const isLimit =
+    lastTest && !lastTest.ok
+      ? lastTest.failureKind === 'rate_limited'
+      : /429|quota|exhausted|rate limit/i.test(error);
+  if (isLimit && (cooldownSecs > 0 || slot.health !== 'healthy')) {
+    const wait = cooldownSecs > 0 ? ` Trying again in ${cooldownSecs} s.` : '';
+    return { tone: 'warn', text: `Google's limit for this key is reached.${wait}` };
+  }
+  if ((lastTest && !lastTest.ok) || (error && slot.health !== 'healthy')) {
+    return { tone: 'warn', text: 'Could not reach Google with this key. Check your internet, then test again.' };
+  }
+  if (slot.health === 'healthy') {
+    const speed = slot.latencyEmaMs != null ? `, ${slot.latencyEmaMs} ms` : '';
+    const when = slot.lastTestedAt ? `, tested ${formatRelativeTime(slot.lastTestedAt).toLowerCase()}` : '';
+    return { tone: 'ok', text: `Works${speed}${when}.` };
+  }
+  return { tone: 'none', text: 'Saved. Not tested yet.' };
+}
 
 interface KeyPoolTabProps {
   keyPool: ApiKeyPoolSnapshot;
@@ -34,6 +68,7 @@ export function KeyPoolTab({ keyPool, onKeysChange, onRefresh, onToast }: KeyPoo
   const [expandedDetails, setExpandedDetails] = useState<Record<number, boolean>>({});
   const [testingSlot, setTestingSlot] = useState<number | null>(null);
   const [testingAll, setTestingAll] = useState(false);
+  const [lastTests, setLastTests] = useState<Record<number, KeyTestResult>>({});
   const [savingSlot, setSavingSlot] = useState<number | null>(null);
   const [localCooldowns, setLocalCooldowns] = useState<Record<number, number>>({});
   const [showGuide, setShowGuide] = useState<boolean>(
@@ -87,6 +122,14 @@ export function KeyPoolTab({ keyPool, onKeysChange, onRefresh, onToast }: KeyPoo
 
   const configuredCount = slots.filter((s) => s.hasKey && s.enabled).length;
 
+  const runTest = async (slot: number) => {
+    const res = await testApiKeySlot(slot);
+    setLastTests((prev) => ({ ...prev, [slot]: res }));
+    await onRefresh();
+    if (res.ok) onToast(`Key ${slot} works`);
+    else onToast(`Key ${slot} failed the test`, 'error');
+  };
+
   const handleSaveSlotKey = async (slotInfo: ApiKeyPublicInfo) => {
     const draft = (draftKeys[slotInfo.slot] ?? '').trim();
     if (!draft) return;
@@ -101,8 +144,7 @@ export function KeyPoolTab({ keyPool, onKeysChange, onRefresh, onToast }: KeyPoo
       // Automatically verify newly pasted key cleanly
       setTestingSlot(slotInfo.slot);
       try {
-        await testApiKeySlot(slotInfo.slot);
-        await onRefresh();
+        await runTest(slotInfo.slot);
       } finally {
         setTestingSlot(null);
       }
@@ -139,6 +181,10 @@ export function KeyPoolTab({ keyPool, onKeysChange, onRefresh, onToast }: KeyPoo
       onKeysChange(updated);
       setDraftKeys((prev) => ({ ...prev, [slot]: '' }));
       setExpandedDetails((prev) => ({ ...prev, [slot]: false }));
+      setLastTests((prev) => {
+        const { [slot]: _cleared, ...rest } = prev;
+        return rest;
+      });
     } catch (err) {
       onToast(`Clear failed: ${err instanceof Error ? err.message : String(err)}`, 'error');
     }
@@ -147,11 +193,7 @@ export function KeyPoolTab({ keyPool, onKeysChange, onRefresh, onToast }: KeyPoo
   const handleTestSlot = async (slot: number) => {
     setTestingSlot(slot);
     try {
-      const res = await testApiKeySlot(slot);
-      await onRefresh();
-      if (!res.ok) {
-        onToast(`Key ${slot}: ${res.message}`, 'error');
-      }
+      await runTest(slot);
     } catch (err) {
       onToast(`Test error: ${err instanceof Error ? err.message : String(err)}`, 'error');
     } finally {
@@ -168,10 +210,16 @@ export function KeyPoolTab({ keyPool, onKeysChange, onRefresh, onToast }: KeyPoo
     try {
       const results = await testAllApiKeys();
       await onRefresh();
+      setLastTests((prev) => {
+        const next = { ...prev };
+        for (const r of results) if (r.slot != null) next[r.slot] = r;
+        return next;
+      });
       const okCount = results.filter((r) => r.ok).length;
-      if (okCount === 0) {
-        onToast('No healthy keys responded', 'error');
-      }
+      onToast(
+        `${okCount} of ${results.length} key${results.length === 1 ? '' : 's'} work${okCount === 1 ? 's' : ''}`,
+        okCount === results.length ? 'info' : 'error'
+      );
     } catch (err) {
       onToast(`Test failed: ${err instanceof Error ? err.message : String(err)}`, 'error');
     } finally {
@@ -253,7 +301,10 @@ export function KeyPoolTab({ keyPool, onKeysChange, onRefresh, onToast }: KeyPoo
               Create a free key, copy it, and paste it into <strong>Key 1</strong> (add backup keys 2–5 anytime).
             </li>
             <li>
-              Hold <strong>Right Alt</strong> to dictate — or press <strong>Right Ctrl + Right Alt</strong> for hands-free mode.
+              Hold <strong>Right Alt</strong> to dictate, or press <strong>Right Ctrl + Right Alt</strong> for hands-free mode.
+            </li>
+            <li>
+              Keys stay on this PC and are only sent to Google. Your audio goes straight to Google under your own key.
             </li>
           </ol>
         </section>
@@ -268,15 +319,14 @@ export function KeyPoolTab({ keyPool, onKeysChange, onRefresh, onToast }: KeyPoo
           const isSaving = savingSlot === slot.slot;
           const cooldownSecs = localCooldowns[slot.slot] ?? slot.cooldownRemainingSecs;
           const isExpanded = Boolean(expandedDetails[slot.slot]);
-          const hasDetails = Boolean(
-            slot.lastError || slot.latencyEmaMs != null || cooldownSecs > 0
-          );
+          const hasDetails = Boolean(slot.lastError);
+          const state = describeKey(slot, cooldownSecs, lastTests[slot.slot]);
 
-          const cardStateClass = !slot.hasKey || !slot.enabled
+          const cardStateClass = !slot.hasKey
             ? 'state-neutral'
-            : slot.health === 'healthy'
+            : state.tone === 'ok'
               ? 'state-healthy'
-              : slot.health === 'invalid' || slot.health === 'cooldown'
+              : state.tone === 'bad'
                 ? 'state-error'
                 : 'state-neutral';
 
@@ -360,15 +410,14 @@ export function KeyPoolTab({ keyPool, onKeysChange, onRefresh, onToast }: KeyPoo
                         <RefreshCw size={13} className={isTesting ? 'spin' : ''} />
                       </button>
 
-                      <button
-                        type="button"
+                      <ConfirmButton
+                        label={`key ${slot.slot}`}
+                        confirmText="Clear"
                         className="btn btn-icon btn-danger-soft"
-                        onClick={() => void handleClearSlot(slot.slot)}
-                        title="Clear key"
-                        aria-label="Clear key"
+                        onConfirm={() => void handleClearSlot(slot.slot)}
                       >
                         <Trash2 size={13} />
-                      </button>
+                      </ConfirmButton>
 
                       <button
                         type="button"
@@ -393,8 +442,9 @@ export function KeyPoolTab({ keyPool, onKeysChange, onRefresh, onToast }: KeyPoo
                           [slot.slot]: !prev[slot.slot],
                         }))
                       }
-                      aria-label="Toggle key details"
-                      title="Details"
+                      aria-label={`Error details for key ${slot.slot}`}
+                      aria-expanded={isExpanded}
+                      title="Error details"
                     >
                       {isExpanded ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
                     </button>
@@ -402,20 +452,14 @@ export function KeyPoolTab({ keyPool, onKeysChange, onRefresh, onToast }: KeyPoo
                 </div>
               </div>
 
+              {slot.hasKey && (
+                <p className={`slot-status tone-${state.tone}`} role="status">
+                  {isTesting || testingAll ? 'Testing…' : state.text}
+                </p>
+              )}
+
               {isExpanded && hasDetails && (
-                <div className="slot-details-dropdown">
-                  {slot.latencyEmaMs != null && (
-                    <span className="badge badge-mono">{slot.latencyEmaMs} ms</span>
-                  )}
-                  {cooldownSecs > 0 && (
-                    <span className="badge badge-amber">Cooldown {cooldownSecs}s</span>
-                  )}
-                  {slot.lastError && (
-                    <span className="slot-error-text" title={slot.lastError}>
-                      {slot.lastError}
-                    </span>
-                  )}
-                </div>
+                <p className="slot-error-detail">{slot.lastError}</p>
               )}
             </section>
           );

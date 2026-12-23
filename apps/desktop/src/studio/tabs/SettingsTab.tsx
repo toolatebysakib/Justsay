@@ -22,7 +22,7 @@ import {
   getVaultFolderPath,
   importPortableConfig,
   listMicrophones,
-  normalizeConfig,
+  openExternalUrl,
   openVaultFolder,
   setHotkeysSuspended,
 } from '../../lib/tauri';
@@ -40,7 +40,7 @@ interface SettingsTabProps {
   config: AppConfig;
   microphones: MicrophoneDevice[];
   onMicrophonesChange: (mics: MicrophoneDevice[]) => void;
-  onUpdateConfig: (next: AppConfig) => Promise<void>;
+  onUpdateConfig: (next: AppConfig) => Promise<boolean>;
   onToast: (msg: string, kind?: 'info' | 'error') => void;
 }
 
@@ -185,13 +185,28 @@ export function SettingsTab({
   const [devOpen, setDevOpen] = useState(false);
   const [editingVaultDir, setEditingVaultDir] = useState(false);
   const [vaultDirDraft, setVaultDirDraft] = useState(config.vaultDir ?? '');
-  const [defaultVaultPath, setDefaultVaultPath] = useState('');
+  const [vaultPath, setVaultPath] = useState('');
 
   useEffect(() => {
-    void getVaultFolderPath().then((p) => {
-      if (p) setDefaultVaultPath(p);
-    });
-  }, []);
+    void getVaultFolderPath()
+      .then((p) => {
+        if (p) setVaultPath(p);
+      })
+      .catch(() => undefined);
+  }, [config.vaultDir]);
+
+  const saveVaultDir = async (next: string | null) => {
+    if (await onUpdateConfig({ ...config, vaultDir: next })) {
+      setEditingVaultDir(false);
+      onToast(next ? 'New recordings go to this folder' : 'Recordings folder reset');
+    }
+  };
+
+  // Links in a desktop window must be handed to the browser.
+  const openLink = (e: React.MouseEvent<HTMLAnchorElement>) => {
+    e.preventDefault();
+    void openExternalUrl(e.currentTarget.href).catch((err) => onToast(String(err), 'error'));
+  };
 
   const importInputRef = useRef<HTMLInputElement | null>(null);
   const capturedSetRef = useRef<Set<string>>(new Set());
@@ -314,7 +329,7 @@ export function SettingsTab({
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `kotha-config-${new Date().toISOString().slice(0, 10)}.json`;
+      a.download = `justsay-settings-${new Date().toISOString().slice(0, 10)}.json`;
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
@@ -332,12 +347,10 @@ export function SettingsTab({
     if (!file) return;
     try {
       const text = await file.text();
-      const updated = await importPortableConfig(text);
-      await onUpdateConfig(normalizeConfig(updated));
-      onToast('Configuration imported', 'info');
+      if (await onUpdateConfig(await importPortableConfig(text))) onToast('Settings imported');
     } catch (err) {
       onToast(
-        `Invalid config JSON: ${err instanceof Error ? err.message : String(err)}`,
+        `Import failed: ${err instanceof Error ? err.message : String(err)}`,
         'error'
       );
     } finally {
@@ -472,6 +485,7 @@ export function SettingsTab({
                 <button
                   type="button"
                   className={`segmented-btn ${config.transcriptionMode === 'SMART' ? 'active' : ''}`}
+                  aria-pressed={config.transcriptionMode === 'SMART'}
                   onClick={() =>
                     void onUpdateConfig({ ...config, transcriptionMode: 'SMART' })
                   }
@@ -481,6 +495,7 @@ export function SettingsTab({
                 <button
                   type="button"
                   className={`segmented-btn ${config.transcriptionMode === 'VERBATIM' ? 'active' : ''}`}
+                  aria-pressed={config.transcriptionMode === 'VERBATIM'}
                   onClick={() =>
                     void onUpdateConfig({ ...config, transcriptionMode: 'VERBATIM' })
                   }
@@ -571,16 +586,16 @@ export function SettingsTab({
             </div>
             <span
               style={{
-                fontSize: 11.5,
+                fontSize: 12,
                 color: 'var(--ink-tertiary)',
                 fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
                 overflow: 'hidden',
                 textOverflow: 'ellipsis',
                 whiteSpace: 'nowrap',
               }}
-              title={config.vaultDir || defaultVaultPath}
+              title={vaultPath}
             >
-              {config.vaultDir || defaultVaultPath || 'Default app data folder'}
+              {vaultPath || 'Default app data folder'}
             </span>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
@@ -588,7 +603,7 @@ export function SettingsTab({
               type="button"
               className="btn btn-sm"
               onClick={() => {
-                setVaultDirDraft(config.vaultDir ?? defaultVaultPath);
+                setVaultDirDraft(config.vaultDir ?? '');
                 setEditingVaultDir((v) => !v);
               }}
             >
@@ -597,7 +612,7 @@ export function SettingsTab({
             <button
               type="button"
               className="btn btn-sm"
-              onClick={() => void openVaultFolder()}
+              onClick={() => void openVaultFolder().catch((err) => onToast(String(err), 'error'))}
             >
               <FolderOpen size={13} />
               Open
@@ -606,6 +621,11 @@ export function SettingsTab({
         </div>
 
         {editingVaultDir && (
+          <p className="field-help" style={{ margin: '0 0 8px' }}>
+            For new recordings. Older ones stay where they are and still play here.
+          </p>
+        )}
+        {editingVaultDir && (
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <input
               type="text"
@@ -613,17 +633,16 @@ export function SettingsTab({
               style={{ flex: 1, fontSize: 12.5, fontFamily: 'ui-monospace, monospace' }}
               value={vaultDirDraft}
               placeholder="C:\Users\You\Documents\JustsayVault"
+              aria-label="Folder for new recordings"
               onChange={(e) => setVaultDirDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') void saveVaultDir(vaultDirDraft.trim() || null);
+              }}
             />
             <button
               type="button"
               className="btn btn-sm btn-primary"
-              onClick={() => {
-                const nextPath = vaultDirDraft.trim() || null;
-                void onUpdateConfig({ ...config, vaultDir: nextPath });
-                setEditingVaultDir(false);
-                onToast(nextPath ? 'Vault folder updated' : 'Vault folder reset to default');
-              }}
+              onClick={() => void saveVaultDir(vaultDirDraft.trim() || null)}
             >
               Save
             </button>
@@ -632,12 +651,8 @@ export function SettingsTab({
                 type="button"
                 className="btn btn-sm btn-ghost"
                 title="Reset to default folder"
-                onClick={() => {
-                  void onUpdateConfig({ ...config, vaultDir: null });
-                  setVaultDirDraft(defaultVaultPath);
-                  setEditingVaultDir(false);
-                  onToast('Vault folder reset to default');
-                }}
+                aria-label="Reset to default folder"
+                onClick={() => void saveVaultDir(null)}
               >
                 <RotateCcw size={12} />
               </button>
@@ -663,6 +678,7 @@ export function SettingsTab({
                   key={sz.value}
                   type="button"
                   className={`segmented-btn ${config.pillSize === sz.value ? 'active' : ''}`}
+                  aria-pressed={config.pillSize === sz.value}
                   onClick={() => void onUpdateConfig({ ...config, pillSize: sz.value })}
                 >
                   {sz.label}
@@ -682,6 +698,7 @@ export function SettingsTab({
                   key={pos.value}
                   type="button"
                   className={`segmented-btn ${config.pillPosition === pos.value ? 'active' : ''}`}
+                  aria-pressed={config.pillPosition === pos.value}
                   onClick={() => void onUpdateConfig({ ...config, pillPosition: pos.value })}
                 >
                   {pos.label}
@@ -728,6 +745,7 @@ export function SettingsTab({
                     key={t}
                     type="button"
                     className={`segmented-btn ${config.theme === t ? 'active' : ''}`}
+                    aria-pressed={config.theme === t}
                     onClick={() => void onUpdateConfig({ ...config, theme: t })}
                   >
                     {t[0].toUpperCase() + t.slice(1)}
@@ -891,6 +909,7 @@ export function SettingsTab({
                     key={item.value}
                     type="button"
                     className={`segmented-btn ${config.liveTypingMode === item.value ? 'active' : ''}`}
+                    aria-pressed={config.liveTypingMode === item.value}
                     onClick={() =>
                       void onUpdateConfig({ ...config, liveTypingMode: item.value })
                     }
@@ -917,6 +936,7 @@ export function SettingsTab({
                     key={item.value}
                     type="button"
                     className={`segmented-btn ${config.vadMode === item.value ? 'active' : ''}`}
+                    aria-pressed={config.vadMode === item.value}
                     onClick={() => void onUpdateConfig({ ...config, vadMode: item.value })}
                   >
                     {item.label}
@@ -934,7 +954,7 @@ export function SettingsTab({
           <div>
             <div className="about-app-row">
               <span className="about-app-name">Justsay</span>
-              <span className="brand-version">v2.4</span>
+              <span className="brand-version">v{__APP_VERSION__}</span>
             </div>
             <div className="about-author">
               by <strong>Sakibul Hasan Sakib</strong>
@@ -946,6 +966,7 @@ export function SettingsTab({
         <div className="about-links">
           <a
             href="mailto:realsakibulhasan@gmail.com"
+            onClick={openLink}
             className="about-link"
           >
             <Mail size={13} strokeWidth={1.9} />
@@ -953,8 +974,7 @@ export function SettingsTab({
           </a>
           <a
             href="https://developer.sakibulhasan.bd"
-            target="_blank"
-            rel="noreferrer"
+            onClick={openLink}
             className="about-link"
           >
             <Globe size={13} strokeWidth={1.9} />
@@ -963,8 +983,7 @@ export function SettingsTab({
           </a>
           <a
             href="https://www.linkedin.com/in/sakibulhasanbd"
-            target="_blank"
-            rel="noreferrer"
+            onClick={openLink}
             className="about-link"
           >
             <ExternalLink size={13} strokeWidth={1.9} />
@@ -972,8 +991,7 @@ export function SettingsTab({
           </a>
           <a
             href="https://github.com/toolatebysakib/Justsay"
-            target="_blank"
-            rel="noreferrer"
+            onClick={openLink}
             className="about-link"
           >
             <Code2 size={13} strokeWidth={1.9} />

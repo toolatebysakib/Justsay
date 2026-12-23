@@ -16,7 +16,7 @@ interface OverviewTabProps {
   vault: VaultEntry[];
   hud: HudState;
   avgRttMs: number | null;
-  onUpdateConfig: (next: AppConfig) => Promise<void>;
+  onUpdateConfig: (next: AppConfig) => Promise<boolean>;
   onToast: (msg: string, kind?: 'info' | 'error') => void;
 }
 
@@ -48,20 +48,25 @@ export function OverviewTab({
   };
 
   const handleStartStop = async () => {
-    if (isListening) {
-      await stopDictation();
-      return;
-    }
-    if (configuredSlots.length === 0) {
+    if (!isListening && configuredSlots.length === 0) {
       onToast('Add an API key in API Key Pool first.', 'error');
       return;
     }
-    await startDictation(null);
+    try {
+      await (isListening ? stopDictation() : startDictation(null));
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), 'error');
+    }
   };
 
   const handleCopyOutput = async () => {
     if (!liveText) return;
-    await copyToClipboard(liveText);
+    try {
+      await copyToClipboard(liveText);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), 'error');
+      return;
+    }
     setCopiedResult(true);
     window.setTimeout(() => setCopiedResult(false), 1600);
   };
@@ -75,7 +80,7 @@ export function OverviewTab({
             <button
               type="button"
               className="btn btn-sm"
-              onClick={() => void cancelDictation()}
+              onClick={() => void cancelDictation().catch(() => undefined)}
               aria-label="Cancel dictation"
             >
               <X size={14} />
@@ -109,7 +114,7 @@ export function OverviewTab({
           <span className="metric-value">{totalWords.toLocaleString()}</span>
         </div>
         <div className="metric-cell">
-          <span className="metric-label">Avg RTT</span>
+          <span className="metric-label">Response Time</span>
           <span className="metric-value mono">{avgRttMs != null ? `${avgRttMs} ms` : '—'}</span>
         </div>
         <div className="metric-cell">
@@ -119,8 +124,8 @@ export function OverviewTab({
           </span>
         </div>
         <div className="metric-cell">
-          <span className="metric-label">Active Keys</span>
-          <span className="metric-value mono">{healthySlots.length} / 5</span>
+          <span className="metric-label">Working Keys</span>
+          <span className="metric-value mono">{healthySlots.length} / {configuredSlots.length}</span>
         </div>
       </div>
 
@@ -132,6 +137,7 @@ export function OverviewTab({
             <button
               type="button"
               className={`segmented-btn ${config.transcriptionMode === 'SMART' ? 'active' : ''}`}
+              aria-pressed={config.transcriptionMode === 'SMART'}
               onClick={() => void handleModeChange('SMART')}
             >
               Smart
@@ -139,6 +145,7 @@ export function OverviewTab({
             <button
               type="button"
               className={`segmented-btn ${config.transcriptionMode === 'VERBATIM' ? 'active' : ''}`}
+              aria-pressed={config.transcriptionMode === 'VERBATIM'}
               onClick={() => void handleModeChange('VERBATIM')}
             >
               Verbatim
@@ -152,7 +159,11 @@ export function OverviewTab({
               <span>{liveText}</span>
             ) : (
               <span className="compact-live-placeholder">
-                {isListening ? 'Listening…' : 'Live transcript appears here…'}
+                {hud.status === 'error' && hud.message
+                  ? hud.message
+                  : isListening
+                    ? 'Listening…'
+                    : 'Live transcript appears here…'}
               </span>
             )}
           </div>
@@ -188,6 +199,9 @@ export function OverviewTab({
           </span>
           <span>
             Hands-Free <kbd className="kbd">{config.toggleShortcut}</kbd>
+          </span>
+          <span>
+            Translate <kbd className="kbd">{config.translateShortcut ?? 'Left Alt'}</kbd>
           </span>
           <span>
             Cancel <kbd className="kbd">Esc</kbd>

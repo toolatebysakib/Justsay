@@ -1962,12 +1962,14 @@ fn import_portable_config(
     state: State<'_, AppState>,
     json: String,
 ) -> Result<AppConfig, String> {
-    let parsed_cfg = if let Ok(bundle) = serde_json::from_str::<PortableConfigBundle>(&json) {
+    let mut parsed_cfg = if let Ok(bundle) = serde_json::from_str::<PortableConfigBundle>(&json) {
         bundle.config
     } else {
         serde_json::from_str::<AppConfig>(&json)
             .map_err(|e| format!("Invalid portable configuration JSON: {e}"))?
     };
+    // A folder path from another PC rarely exists here.
+    parsed_cfg.vault_dir = state.current_config().vault_dir;
     apply_config_update(&app, &state, parsed_cfg)
 }
 

@@ -1465,4 +1465,18 @@ mod tests {
         cfg.translate_shortcut = "alt right".into();
         assert!(validate_shortcuts(&cfg).is_err());
     }
+
+    #[test]
+    fn typing_while_a_hold_key_is_still_down_does_not_start_a_dictation() {
+        let mut sm = default_machine();
+        let t0 = Instant::now();
+        // Hands-free on, off, and Right Alt is released last.
+        sm.on_key_event(PhysicalKey::RightCtrl, true, t0);
+        sm.on_key_event(PhysicalKey::RightAlt, true, t0);
+        sm.reset_active_state();
+        sm.on_key_event(PhysicalKey::RightCtrl, false, t0);
+        let o = sm.on_key_event(PhysicalKey::Letter(b'A'), true, t0);
+        assert_eq!(o.action, None);
+        assert_eq!(sm.session_state, HookSessionState::Idle);
+    }
 }
