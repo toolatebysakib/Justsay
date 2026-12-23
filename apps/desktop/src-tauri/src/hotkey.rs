@@ -918,6 +918,18 @@ mod win_hook {
         })
     }
 
+    /// Windows takes a simulated right-hand Ctrl or Alt without the extended flag for the left-hand
+    /// one, which the real key-up would then never release.
+    pub(super) fn is_extended_modifier(key: PhysicalKey) -> bool {
+        matches!(
+            key,
+            PhysicalKey::RightCtrl
+                | PhysicalKey::RightAlt
+                | PhysicalKey::LeftWin
+                | PhysicalKey::RightWin
+        )
+    }
+
     /// Presses `modifier` and then the key of `event` for Windows. The physical key-up events
     /// follow later and pass through the hook normally.
     unsafe fn replay_chord(modifier: PhysicalKey, event: &KBDLLHOOKSTRUCT) {
@@ -937,9 +949,8 @@ mod win_hook {
             },
         };
         let modifier_scan = MapVirtualKeyW(modifier_vk as u32, MAPVK_VK_TO_VSC) as u16;
-        let is_win = matches!(modifier, PhysicalKey::LeftWin | PhysicalKey::RightWin);
         let inputs = [
-            key_down(modifier_vk, modifier_scan, is_win),
+            key_down(modifier_vk, modifier_scan, is_extended_modifier(modifier)),
             key_down(
                 event.vkCode as VIRTUAL_KEY,
                 event.scanCode as u16,
@@ -1414,6 +1425,15 @@ mod tests {
             assert!(!o.suppress_event, "{key:?} {down}");
         }
         assert_eq!(sm.session_state, HookSessionState::Idle);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_replayed_right_alt_is_not_turned_into_left_alt() {
+        assert!(win_hook::is_extended_modifier(PhysicalKey::RightAlt));
+        assert!(win_hook::is_extended_modifier(PhysicalKey::RightCtrl));
+        assert!(!win_hook::is_extended_modifier(PhysicalKey::LeftAlt));
+        assert!(!win_hook::is_extended_modifier(PhysicalKey::RightShift));
     }
 
     #[test]
