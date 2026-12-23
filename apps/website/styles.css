@@ -1668,3 +1668,9 @@ section[id], #feedback, #keys { scroll-margin-top: 16px; }
     transition: none !important;
   }
 }
+
+@media (max-width: 370px) {
+  .brand-sub {
+    display: none;
+  }
+}
