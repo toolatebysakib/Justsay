@@ -1,5 +1,5 @@
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{SampleFormat, StreamConfig};
+use cpal::{SampleFormat, StreamConfig, StreamError};
 use kotha_core::{compute_pcm_levels, TARGET_CHUNK_SAMPLES, TARGET_SAMPLE_RATE_HZ};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -248,14 +248,17 @@ pub struct AudioCapture {
 }
 
 impl AudioCapture {
-    pub fn start<F1, F2>(
+    /// `on_device_lost` runs once if the microphone disappears while recording.
+    pub fn start<F1, F2, F3>(
         preferred_device: Option<String>,
         on_pcm_chunk: F1,
         on_levels: F2,
+        on_device_lost: F3,
     ) -> Result<Self, String>
     where
         F1: FnMut(&[u8]) + Send + 'static,
         F2: FnMut(AudioLevelsPayload) + Send + 'static,
+        F3: FnOnce() + Send + 'static,
     {
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
         let (stop_tx, stop_rx) = mpsc::channel::<()>();
@@ -310,8 +313,14 @@ impl AudioCapture {
                     on_levels,
                 )));
 
-                let err_fn = |err| {
+                let mut on_device_lost = Some(on_device_lost);
+                let err_fn = move |err| {
                     tracing::warn!("cpal input stream error: {err}");
+                    if matches!(err, StreamError::DeviceNotAvailable) {
+                        if let Some(notify) = on_device_lost.take() {
+                            notify();
+                        }
+                    }
                 };
 
                 let stream_result = match sample_format {
@@ -463,8 +472,10 @@ impl AudioCapture {
             Err(_) => {
                 stop_flag.store(true, Ordering::SeqCst);
                 let _ = stop_tx.send(());
-                let _ = worker.join();
-                Err("Timed out waiting for microphone input stream to start.".to_string())
+                // The audio driver is stuck, so waiting for the thread could freeze dictation for
+                // good. It ends by itself once the driver answers.
+                drop(worker);
+                Err("The microphone did not start. Check it in Windows sound settings.".to_string())
             }
         }
     }

@@ -8,7 +8,7 @@ pub mod window_ctrl;
 use audio_capture::{AudioCapture, AudioDeviceInfo, AudioLevelsPayload};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use chrono::Utc;
-use hotkey::{ActiveTrigger, HotkeyController};
+use hotkey::{ActiveTrigger, HotkeyCommand, HotkeyController};
 use injector::{ActiveAppInfo, InsertionStatus};
 use kotha_core::{
     default_data_dir, sync_english_vocab_with_hydrogen, test_api_key, transcribe_saved_wav,
@@ -137,6 +137,8 @@ pub struct DictationStopResult {
     pub api_key_slot: usize,
     pub session_recovered: bool,
     pub used_replay_fallback: bool,
+    /// Some speech could not be transcribed; the recording is in the Audio Vault.
+    pub incomplete: bool,
     pub latency_ms: u64,
 }
 
@@ -169,7 +171,9 @@ struct ActiveDictation {
     vad_mode: VadMode,
     live_typing_mode: LiveTypingMode,
     live_typed_text: Arc<Mutex<String>>,
-    translate_mode: bool,
+    /// What started this dictation, so that releasing another key cannot stop it.
+    trigger: ActiveTrigger,
+    generation: u64,
     event_task: tauri::async_runtime::JoinHandle<()>,
 }
 
@@ -231,6 +235,12 @@ impl AppState {
 
         let mut key_pool = ApiKeyPool::load_or_default(&keys_path)
             .map_err(|e| format!("Failed to load API key pool: {e}"))?;
+        if key_pool.needs_sealing() {
+            // Version 2.4.0 and earlier stored keys as plain text.
+            if let Err(e) = key_pool.save_to_file(&keys_path) {
+                tracing::warn!("Could not encrypt the stored API keys: {e}");
+            }
+        }
         if was_pre_v3 && key_pool.strategy != RotationStrategy::Priority {
             key_pool.strategy = RotationStrategy::Priority;
             let _ = key_pool.save_to_file(&keys_path);
@@ -240,8 +250,8 @@ impl AppState {
         let vault =
             AudioVault::new(vault_dir).map_err(|e| format!("Failed to initialize Audio Vault: {e}"))?;
 
-        if config.audio_vault_retention_days > 0 {
-            let _ = vault.prune_older_than_days(config.audio_vault_retention_days);
+        if let Err(e) = vault.set_custom_dir(custom_vault_dir(&config).as_deref()) {
+            tracing::warn!("Chosen recordings folder is unavailable, using the default: {e}");
         }
 
         let initial_hud = HudStatePayload::idle(&config);
@@ -273,11 +283,24 @@ impl AppState {
     }
 
     fn is_dictating(&self) -> bool {
+        self.active_session().is_some()
+    }
+
+    /// Trigger and generation of the dictation that is recording right now.
+    fn active_session(&self) -> Option<(ActiveTrigger, u64)> {
         self.active_dictation
             .lock()
-            .map(|g| g.is_some())
-            .unwrap_or(false)
+            .ok()
+            .and_then(|g| g.as_ref().map(|a| (a.trigger, a.generation)))
     }
+}
+
+fn custom_vault_dir(cfg: &AppConfig) -> Option<PathBuf> {
+    cfg.vault_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
 }
 
 fn build_hydrogen_snapshot(state: &AppState) -> HydrogenStatusSnapshot {
@@ -301,7 +324,7 @@ async fn run_hydrogen_sync_cycle(
     force: bool,
 ) -> Result<HydrogenSyncOutcome, String> {
     let _sync_guard = state.hydrogen_sync_lock.lock().await;
-    let mut cfg = state.current_config();
+    let cfg = state.current_config();
     let now = Utc::now();
 
     if !force && !cfg.hydrogen_vocab.enabled {
@@ -408,15 +431,19 @@ async fn run_hydrogen_sync_cycle(
     };
 
     if !outcome.added_terms.is_empty() {
-        cfg.custom_vocabulary = vocab_clone;
-        cfg.sanitize();
-        if let Err(e) = cfg.save_to_file(&state.config_path) {
-            tracing::warn!("Failed saving Hydrogen-learned vocabulary: {e}");
+        // The request took seconds. Add the words to the settings as they are now, instead of
+        // writing back the old copy and undoing whatever the user changed meanwhile.
+        let updated = state.config.lock().ok().map(|mut current| {
+            current.custom_vocabulary.extend(outcome.added_terms.iter().cloned());
+            current.sanitize();
+            if let Err(e) = current.save_to_file(&state.config_path) {
+                tracing::warn!("Failed saving Hydrogen-learned vocabulary: {e}");
+            }
+            current.clone()
+        });
+        if let Some(updated) = updated {
+            let _ = app.emit(EVENT_CONFIG_UPDATED, &updated);
         }
-        if let Ok(mut guard) = state.config.lock() {
-            *guard = cfg.clone();
-        }
-        let _ = app.emit(EVENT_CONFIG_UPDATED, &cfg);
     }
 
     let snap = build_hydrogen_snapshot(state);
@@ -512,13 +539,22 @@ fn schedule_hud_idle_or_hide(app: &AppHandle, state: &AppState, delay_ms: u64) {
     });
 }
 
+/// Shows why a dictation could not start and frees the hotkeys for the next attempt.
+fn show_start_error(app: &AppHandle, state: &AppState, cfg: &AppConfig, hud: HudStatePayload) {
+    window_ctrl::show_overlay_without_focus(app, cfg.pill_position);
+    emit_hud_state(app, state, hud);
+    schedule_hud_idle_or_hide(app, state, 2800);
+    app.state::<HotkeyController>().reset();
+}
+
 async fn start_dictation_internal(
     app: &AppHandle,
     state: &AppState,
     source_text: Option<String>,
     test_pad_mode: Option<bool>,
-    translate_mode: bool,
+    trigger: ActiveTrigger,
 ) -> Result<(), String> {
+    let translate_mode = trigger == ActiveTrigger::Translate;
     let _op_guard = state.session_op_lock.lock().await;
 
     if state.is_dictating() {
@@ -597,10 +633,7 @@ async fn start_dictation_internal(
             err_hud.is_test_pad = is_test_pad;
             err_hud.is_voice_edit = is_voice_edit;
             err_hud.message = Some(msg.clone());
-            window_ctrl::show_overlay_without_focus(app, cfg.pill_position);
-            emit_hud_state(app, state, err_hud);
-            schedule_hud_idle_or_hide(app, state, 2800);
-            app.state::<HotkeyController>().set_active_trigger(ActiveTrigger::None);
+            show_start_error(app, state, &cfg, err_hud);
             return Err(msg);
         }
     };
@@ -608,6 +641,7 @@ async fn start_dictation_internal(
     let live_slot = Arc::new(Mutex::new(Some(live_session)));
     let live_for_mic = live_slot.clone();
     let app_for_levels = app.clone();
+    let app_for_mic_loss = app.clone();
 
     let audio_capture = match AudioCapture::start(
         cfg.microphone_device.clone(),
@@ -621,6 +655,11 @@ async fn start_dictation_internal(
         move |levels| {
             let _ = app_for_levels.emit(EVENT_AUDIO_LEVELS, levels);
         },
+        move || {
+            app_for_mic_loss
+                .state::<HotkeyController>()
+                .send(HotkeyCommand::MicrophoneLost(generation));
+        },
     ) {
         Ok(cap) => cap,
         Err(mic_err) => {
@@ -633,10 +672,7 @@ async fn start_dictation_internal(
             err_hud.is_test_pad = is_test_pad;
             err_hud.is_voice_edit = is_voice_edit;
             err_hud.message = Some(mic_err.clone());
-            window_ctrl::show_overlay_without_focus(app, cfg.pill_position);
-            emit_hud_state(app, state, err_hud);
-            schedule_hud_idle_or_hide(app, state, 2800);
-            app.state::<HotkeyController>().set_active_trigger(ActiveTrigger::None);
+            show_start_error(app, state, &cfg, err_hud);
             return Err(mic_err);
         }
     };
@@ -716,10 +752,13 @@ async fn start_dictation_internal(
                     hud.active_slot = Some(slot);
                     if reconnected {
                         hud.session_recovered = true;
-                        hud.message = Some("Recovered".to_string());
-                    } else {
-                        hud.message = None;
                     }
+                    // Also replaces an earlier "no connection" warning.
+                    hud.message = if translate_mode {
+                        Some("TRANSLATE".to_string())
+                    } else {
+                        reconnected.then(|| "Recovered".to_string())
+                    };
                 }
                 LiveSessionEvent::InterimTranscript {
                     text,
@@ -856,50 +895,80 @@ async fn start_dictation_internal(
             vad_mode: cfg.vad_mode,
             live_typing_mode,
             live_typed_text,
-            translate_mode,
+            trigger,
+            generation,
             event_task,
         });
     }
+    if matches!(trigger, ActiveTrigger::PushToTalk | ActiveTrigger::Translate) {
+        watch_for_lost_key_release(app.clone(), generation);
+    }
 
     Ok(())
+}
+
+/// The release of a held key never arrives when the lock screen or an administrator prompt opens
+/// in between. Without this the microphone would keep recording until the app is restarted.
+fn watch_for_lost_key_release(app: AppHandle, generation: u64) {
+    tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            match app.state::<AppState>().active_session() {
+                Some((ActiveTrigger::PushToTalk | ActiveTrigger::Translate, current))
+                    if current == generation => {}
+                _ => return,
+            }
+            if !hotkey::input_desktop_available() {
+                app.state::<HotkeyController>().release_all();
+                return;
+            }
+        }
+    });
+}
+
+/// A dictation whose microphone is off and whose transcript is still on its way.
+struct StoppedDictation {
+    active: ActiveDictation,
+    cfg: AppConfig,
+    generation: u64,
+    hud: HudStatePayload,
 }
 
 async fn stop_dictation_internal(
     app: &AppHandle,
     state: &AppState,
 ) -> Result<DictationStopResult, String> {
-    let mut active = {
-        let _op_guard = state.session_op_lock.lock().await;
-        app.state::<HotkeyController>().set_active_trigger(ActiveTrigger::None);
-        hotkey::unregister_escape_cancel(app);
-        let taken = state
-            .active_dictation
-            .lock()
-            .ok()
-            .and_then(|mut g| g.take());
-        match taken {
-            Some(a) => a,
-            None => return Err("No active dictation session.".to_string()),
-        }
-    };
+    let stopped = stop_recording(app, state).await?;
+    finish_dictation(app, state, stopped).await
+}
+
+/// Ends the recording. Afterwards the next dictation may start, even though the transcript of
+/// this one is not ready yet.
+async fn stop_recording(app: &AppHandle, state: &AppState) -> Result<StoppedDictation, String> {
+    let _op_guard = state.session_op_lock.lock().await;
+    hotkey::unregister_escape_cancel(app);
+    let mut active = state
+        .active_dictation
+        .lock()
+        .ok()
+        .and_then(|mut g| g.take())
+        .ok_or_else(|| "No active dictation session.".to_string())?;
 
     let cfg = state.current_config();
     sound_fx::play(sound_fx::SoundCue::End, cfg.sound_effects_enabled);
-    let gen = state.hud_generation.fetch_add(1, Ordering::SeqCst) + 1;
+    let generation = state.hud_generation.fetch_add(1, Ordering::SeqCst) + 1;
 
     // Emit minimal Processing state while finalizing audio & transcript
-    let mut proc_hud = state
+    let mut hud = state
         .hud_state
         .lock()
         .map(|g| g.clone())
         .unwrap_or_else(|_| HudStatePayload::idle(&cfg));
-    proc_hud.status = HudStatus::Processing;
-    proc_hud.elapsed_ms = active.started_at.elapsed().as_millis() as u64;
-    proc_hud.message = None;
-    let prev_is_voice_edit = proc_hud.is_voice_edit;
-    let prev_from_slot = proc_hud.from_slot;
-    let prev_to_slot = proc_hud.to_slot;
-    emit_hud_state(app, state, proc_hud);
+    hud.status = HudStatus::Processing;
+    hud.elapsed_ms = active.started_at.elapsed().as_millis() as u64;
+    hud.message = (active.trigger == ActiveTrigger::Translate).then(|| "TRANSLATE".to_string());
+    emit_hud_state(app, state, hud.clone());
+    sync_tray_visuals(app, false, &cfg);
 
     // Stop mic capture synchronously on blocking pool (flushes trailing partial PCM < 100ms)
     if let Some(mut cap) = active.audio_capture.take() {
@@ -908,6 +977,26 @@ async fn stop_dictation_internal(
         })
         .await;
     }
+
+    Ok(StoppedDictation {
+        active,
+        cfg,
+        generation,
+        hud,
+    })
+}
+
+async fn finish_dictation(
+    app: &AppHandle,
+    state: &AppState,
+    stopped: StoppedDictation,
+) -> Result<DictationStopResult, String> {
+    let StoppedDictation {
+        active,
+        cfg,
+        generation: gen,
+        hud: previous_hud,
+    } = stopped;
 
     let live_session = active
         .live_session
@@ -922,7 +1011,6 @@ async fn stop_dictation_internal(
         live_session.finish().await
     };
     active.event_task.abort();
-    sync_tray_visuals(app, false, &cfg);
 
     let outcome = match outcome_res {
         Ok(o) => o,
@@ -931,15 +1019,19 @@ async fn stop_dictation_internal(
             let mut err_hud = HudStatePayload::idle(&cfg);
             err_hud.status = HudStatus::Error;
             err_hud.message = Some(msg.clone());
-            emit_hud_state(app, state, err_hud);
+            if state.hud_generation.load(Ordering::SeqCst) == gen {
+                emit_hud_state(app, state, err_hud);
+                schedule_hud_idle_or_hide(app, state, 2800);
+            }
             emit_keys_updated(app, state);
-            schedule_hud_idle_or_hide(app, state, 2800);
             return Err(msg);
         }
     };
 
     let raw_transcript = outcome.transcript.trim().to_string();
-    let final_transcript = if active.translate_mode && !raw_transcript.is_empty() {
+    let mut translation_failed = false;
+    let final_transcript = if active.trigger == ActiveTrigger::Translate && !raw_transcript.is_empty()
+    {
         match kotha_core::live_client::translate_text_with_failover(
             &state.key_pool,
             Some(state.keys_path.as_path()),
@@ -949,9 +1041,11 @@ async fn stop_dictation_internal(
         .await
         {
             Ok(translated) if !translated.trim().is_empty() => translated.trim().to_string(),
-            Ok(_) => raw_transcript.clone(),
-            Err(e) => {
-                tracing::warn!("Translation fallback to raw transcript: {e}");
+            other => {
+                if let Err(e) = other {
+                    tracing::warn!("Translation fallback to raw transcript: {e}");
+                }
+                translation_failed = true;
                 raw_transcript.clone()
             }
         }
@@ -966,18 +1060,24 @@ async fn stop_dictation_internal(
 
     let mut insertion_status = "Empty".to_string();
     let mut final_target_app = active.target_app.as_ref().map(|a| a.display_name.clone());
-    let hud_status;
+    let mut hud_status;
     let mut hud_msg: Option<String> = None;
     let mut hide_delay_ms = 650u64;
 
     if processed_text.trim().is_empty() {
         hud_status = HudStatus::Error;
-        hud_msg = Some(if outcome.duration_ms < 250 {
-            "Too short".to_string()
+        if outcome.incomplete {
+            insertion_status = "NotTranscribed".to_string();
+            hud_msg = Some("Offline, saved to Vault".to_string());
+            hide_delay_ms = 3200;
         } else {
-            "No speech".to_string()
-        });
-        hide_delay_ms = 1600;
+            hud_msg = Some(if outcome.duration_ms < 250 {
+                "Too short".to_string()
+            } else {
+                "No speech".to_string()
+            });
+            hide_delay_ms = 1600;
+        }
     } else if active.test_pad_mode {
         insertion_status = "TestPad".to_string();
         hud_status = HudStatus::Inserted;
@@ -1032,14 +1132,26 @@ async fn stop_dictation_internal(
             let inj = tokio::task::spawn_blocking(move || {
                 injector::inject_text(&text_for_inject, &cfg_for_inject, fallback_app.as_ref())
             })
-            .await
-            .map_err(|e| format!("Injector task failed: {e}"))?;
+            .await;
+            // A crash while pasting must not lose the transcript: it still goes to the Vault.
+            let (status, target) = match inj {
+                Ok(inj) => {
+                    if let Some(message) = &inj.message {
+                        tracing::warn!("Paste: {message}");
+                    }
+                    (inj.status, inj.target_app)
+                }
+                Err(e) => {
+                    tracing::error!("Paste task failed: {e}");
+                    (InsertionStatus::Failed, None)
+                }
+            };
 
-            insertion_status = inj.status.as_str().to_string();
-            if inj.target_app.is_some() {
-                final_target_app = inj.target_app;
+            insertion_status = status.as_str().to_string();
+            if target.is_some() {
+                final_target_app = target;
             }
-            match inj.status {
+            match status {
                 InsertionStatus::Inserted => {
                     hud_status = HudStatus::Inserted;
                     hud_msg = None;
@@ -1050,11 +1162,25 @@ async fn stop_dictation_internal(
                     hud_msg = Some("Copied".to_string());
                     hide_delay_ms = 1400;
                 }
+                InsertionStatus::Failed => {
+                    hud_status = HudStatus::Error;
+                    hud_msg = Some("Not pasted, saved to Vault".to_string());
+                    hide_delay_ms = 3200;
+                }
                 InsertionStatus::Empty => {
                     hud_status = HudStatus::Idle;
                 }
             }
         }
+    }
+    if hud_status == HudStatus::Inserted && (outcome.incomplete || translation_failed) {
+        hud_status = HudStatus::Error;
+        hud_msg = Some(if outcome.incomplete {
+            "Part missing, see Vault".to_string()
+        } else {
+            "Not translated".to_string()
+        });
+        hide_delay_ms = 3200;
     }
 
     let target_app_icon = active
@@ -1104,13 +1230,13 @@ async fn stop_dictation_internal(
                 target_app: final_target_app.clone(),
                 api_key_slot: Some(outcome.api_key_slot),
                 active_slot: Some(outcome.api_key_slot),
-                from_slot: prev_from_slot,
-                to_slot: prev_to_slot,
+                from_slot: previous_hud.from_slot,
+                to_slot: previous_hud.to_slot,
                 message: hud_msg,
                 started_at_ms: None,
                 elapsed_ms: outcome.duration_ms,
                 is_test_pad: active.test_pad_mode,
-                is_voice_edit: prev_is_voice_edit,
+                is_voice_edit: previous_hud.is_voice_edit,
                 session_recovered: outcome.session_recovered,
             },
         );
@@ -1127,6 +1253,7 @@ async fn stop_dictation_internal(
         api_key_slot: outcome.api_key_slot,
         session_recovered: outcome.session_recovered,
         used_replay_fallback: outcome.used_replay_fallback,
+        incomplete: outcome.incomplete,
         latency_ms: outcome.latency_ms,
     })
 }
@@ -1134,7 +1261,6 @@ async fn stop_dictation_internal(
 async fn cancel_dictation_internal(app: &AppHandle, state: &AppState) -> Result<(), String> {
     let mut active = {
         let _op_guard = state.session_op_lock.lock().await;
-        app.state::<HotkeyController>().set_active_trigger(ActiveTrigger::None);
         hotkey::unregister_escape_cancel(app);
         state
             .active_dictation
@@ -1177,40 +1303,72 @@ async fn cancel_dictation_internal(app: &AppHandle, state: &AppState) -> Result<
     Ok(())
 }
 
-pub(crate) async fn hotkey_start_dictation(app: AppHandle, trigger: ActiveTrigger) {
+/// Runs hotkey requests one after another. Handling each in its own task let a quick release
+/// overtake its own press, which left the microphone on, or let it stop the next dictation.
+fn spawn_hotkey_worker(app: AppHandle, mut commands: mpsc::UnboundedReceiver<HotkeyCommand>) {
+    tauri::async_runtime::spawn(async move {
+        while let Some(command) = commands.recv().await {
+            handle_hotkey_command(&app, command).await;
+        }
+    });
+}
+
+async fn handle_hotkey_command(app: &AppHandle, command: HotkeyCommand) {
     let state = app.state::<AppState>();
-    let is_translate = trigger == ActiveTrigger::Translate;
-    if let Err(err) =
-        start_dictation_internal(&app, &state, None, Some(false), is_translate).await
-    {
+    let active = state.active_session();
+    match command {
+        HotkeyCommand::Start(trigger) if active.is_none() => {
+            start_from_hotkey(app, &state, trigger).await;
+        }
+        HotkeyCommand::Stop(trigger) if active.is_some_and(|(t, _)| t == trigger) => {
+            stop_in_background(app, &state).await;
+        }
+        HotkeyCommand::Toggle => match active {
+            Some(_) => stop_in_background(app, &state).await,
+            None => start_from_hotkey(app, &state, ActiveTrigger::Toggle).await,
+        },
+        HotkeyCommand::Promote => {
+            if let Ok(mut guard) = state.active_dictation.lock() {
+                if let Some(a) = guard.as_mut() {
+                    if a.trigger == ActiveTrigger::PushToTalk {
+                        a.trigger = ActiveTrigger::Toggle;
+                    }
+                }
+            }
+        }
+        HotkeyCommand::Cancel if active.is_some() => {
+            let _ = cancel_dictation_internal(app, &state).await;
+        }
+        HotkeyCommand::MicrophoneLost(generation)
+            if active.is_some_and(|(_, g)| g == generation) =>
+        {
+            tracing::warn!("Microphone disconnected; finishing with the audio recorded so far");
+            stop_in_background(app, &state).await;
+        }
+        // The request no longer applies, for example the release of a key that started nothing.
+        _ => {}
+    }
+}
+
+async fn start_from_hotkey(app: &AppHandle, state: &AppState, trigger: ActiveTrigger) {
+    if let Err(err) = start_dictation_internal(app, state, None, Some(false), trigger).await {
         tracing::warn!("Hotkey start dictation failed ({trigger:?}): {err}");
     }
 }
 
-pub(crate) async fn hotkey_stop_dictation(app: AppHandle) {
-    let state = app.state::<AppState>();
-    if let Err(err) = stop_dictation_internal(&app, &state).await {
-        tracing::debug!("Hotkey stop dictation skipped/failed: {err}");
-    }
-}
-
-pub(crate) async fn hotkey_toggle_dictation(app: AppHandle) {
-    let state = app.state::<AppState>();
-    if state.is_dictating() {
-        let _ = stop_dictation_internal(&app, &state).await;
-    } else {
-        app.state::<HotkeyController>()
-            .set_active_trigger(ActiveTrigger::Toggle);
-        if let Err(err) = start_dictation_internal(&app, &state, None, Some(false), false).await {
-            tracing::warn!("Hotkey toggle dictation failed: {err}");
+/// Stops recording now and transcribes in its own task, so the next key press is not kept waiting.
+async fn stop_in_background(app: &AppHandle, state: &AppState) {
+    match stop_recording(app, state).await {
+        Ok(stopped) => {
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let state = app.state::<AppState>();
+                if let Err(err) = finish_dictation(&app, &state, stopped).await {
+                    tracing::warn!("Dictation could not be finished: {err}");
+                }
+            });
         }
-    }
-}
-
-pub(crate) async fn hotkey_cancel_dictation(app: AppHandle) {
-    let state = app.state::<AppState>();
-    if state.is_dictating() {
-        let _ = cancel_dictation_internal(&app, &state).await;
+        Err(err) => tracing::debug!("Stop skipped: {err}"),
     }
 }
 
@@ -1220,9 +1378,14 @@ fn apply_config_update(
     mut next: AppConfig,
 ) -> Result<AppConfig, String> {
     next.sanitize();
-    hotkey::validate_shortcut(&next.push_to_talk_shortcut)?;
-    hotkey::validate_shortcut(&next.toggle_shortcut)?;
-    hotkey::validate_shortcut(&next.translate_shortcut)?;
+    hotkey::validate_shortcuts(&next)?;
+    let vault_dir = custom_vault_dir(&next);
+    if vault_dir != custom_vault_dir(&state.current_config()) {
+        state
+            .vault
+            .set_custom_dir(vault_dir.as_deref())
+            .map_err(|e| format!("Cannot use this recordings folder: {e}"))?;
+    }
 
     next.save_to_file(&state.config_path)
         .map_err(|e| format!("Failed to save config: {e}"))?;
@@ -1331,9 +1494,7 @@ async fn start_dictation(
     source_text: Option<String>,
     test_pad_mode: Option<bool>,
 ) -> Result<(), String> {
-    app.state::<HotkeyController>()
-        .set_active_trigger(ActiveTrigger::Command);
-    start_dictation_internal(&app, &state, source_text, test_pad_mode, false).await
+    start_dictation_internal(&app, &state, source_text, test_pad_mode, ActiveTrigger::Command).await
 }
 
 #[tauri::command]
@@ -1822,9 +1983,8 @@ fn set_hotkeys_suspended(app: AppHandle, suspended: bool) -> Result<(), String> 
 }
 
 #[tauri::command]
-async fn toggle_dictation(app: AppHandle) -> Result<(), String> {
-    hotkey_toggle_dictation(app).await;
-    Ok(())
+fn toggle_dictation(app: AppHandle) {
+    app.state::<HotkeyController>().send(HotkeyCommand::Toggle);
 }
 
 #[tauri::command]
@@ -1860,6 +2020,27 @@ fn spawn_hydrogen_vocab_scheduler(app: AppHandle) {
                 tracing::debug!("Hydrogen auto-vocab check: {err}");
             }
             tokio::time::sleep(Duration::from_secs(60)).await;
+        }
+    });
+}
+
+/// Applies the retention setting. The app often runs for weeks, so doing this only at startup
+/// would keep recordings much longer than Settings promises.
+fn spawn_vault_cleanup(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        loop {
+            let handle = app.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let state = handle.state::<AppState>();
+                let days = state.current_config().audio_vault_retention_days;
+                match state.vault.prune_older_than_days(days) {
+                    Ok(0) => {}
+                    Ok(_) => emit_vault_updated(&handle, &state),
+                    Err(e) => tracing::warn!("Audio Vault cleanup failed: {e}"),
+                }
+            })
+            .await;
+            tokio::time::sleep(Duration::from_secs(6 * 60 * 60)).await;
         }
     });
 }
@@ -1953,10 +2134,9 @@ fn setup_tray(app: &AppHandle, cfg: &AppConfig) -> Result<(), String> {
         })
         .on_menu_event(|app_handle, event| match event.id().as_ref() {
             "dictate_toggle" => {
-                let handle = app_handle.clone();
-                tauri::async_runtime::spawn(async move {
-                    hotkey_toggle_dictation(handle).await;
-                });
+                app_handle
+                    .state::<HotkeyController>()
+                    .send(HotkeyCommand::Toggle);
             }
             "open_studio" => {
                 window_ctrl::show_and_focus_studio(app_handle);
@@ -2009,6 +2189,7 @@ fn setup_tray(app: &AppHandle, cfg: &AppConfig) -> Result<(), String> {
 pub fn run() {
     let app_state = AppState::initialize().expect("Failed to initialize Justsay state");
     let autostart_arg = std::env::args().any(|a| a == "--autostart");
+    let (hotkeys, hotkey_commands) = HotkeyController::new();
 
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
@@ -2020,11 +2201,14 @@ pub fn run() {
         ))
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .manage(app_state)
-        .manage(HotkeyController::default())
+        .manage(hotkeys)
         .on_window_event(|window, event| {
             if window.label() == "studio" {
                 if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                     api.prevent_close();
+                    // Closing the window while a new shortcut is being recorded must not leave
+                    // every hotkey switched off.
+                    window.state::<HotkeyController>().set_suspended(false);
                     let _ = window.hide();
                 }
             }
@@ -2047,6 +2231,15 @@ pub fn run() {
                 tracing::warn!("System tray unavailable in current session: {e}");
             }
 
+            // Runs only in the first instance, and before any hotkey can start a recording.
+            match state.vault.recover_orphans() {
+                Ok(0) => {}
+                Ok(n) => tracing::info!("Recovered {n} recordings from an interrupted session"),
+                Err(e) => tracing::warn!("Could not check for interrupted recordings: {e}"),
+            }
+            spawn_vault_cleanup(handle.clone());
+
+            spawn_hotkey_worker(handle.clone(), hotkey_commands);
             if let Err(e) = hotkey::sync_shortcuts(handle, &cfg) {
                 tracing::warn!("Global shortcut setup warning: {e}");
             }
@@ -2143,12 +2336,29 @@ fn open_external_url(url: String) -> Result<(), String> {
     {
         return Err("Only http/https/mailto links are allowed.".to_string());
     }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace() || c == '"') {
+        return Err("This link contains characters that are not allowed.".to_string());
+    }
     #[cfg(target_os = "windows")]
     {
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", trimmed])
-            .spawn()
-            .map_err(|e| e.to_string())?;
+        // Not `cmd /C start`: the command shell would run anything after a `&` in the link.
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+        let (verb, target) = (wide("open"), wide(trimmed));
+        let code = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                verb.as_ptr(),
+                target.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        } as isize;
+        if code <= 32 {
+            return Err(format!("Windows could not open the link (code {code})"));
+        }
     }
     #[cfg(target_os = "macos")]
     {

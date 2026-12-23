@@ -3,6 +3,7 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager};
+use tokio::sync::mpsc;
 
 #[cfg(not(windows))]
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
@@ -11,13 +12,32 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 /// into a Hands-Free toggle session cleanly (for staggered two-key chord presses).
 const CHORD_PROMOTE_WINDOW: Duration = Duration::from_millis(280);
 
+/// Another key this soon after Left Alt or a Windows key means an ordinary shortcut such as
+/// Alt+Tab, not the start of a dictation.
+const SYSTEM_CHORD_WINDOW: Duration = Duration::from_millis(1000);
+
+/// What started the current dictation, and therefore what may stop it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveTrigger {
-    None,
     PushToTalk,
     Toggle,
     Translate,
     Command,
+}
+
+/// Hotkey requests, handled strictly in the order the keys were pressed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HotkeyCommand {
+    /// A hold-to-talk key went down.
+    Start(ActiveTrigger),
+    /// That key was released. Ignored unless it is what started the current dictation.
+    Stop(ActiveTrigger),
+    /// A push-to-talk hold became hands-free.
+    Promote,
+    Toggle,
+    Cancel,
+    /// The microphone of the dictation with this generation disappeared.
+    MicrophoneLost(u64),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -378,6 +398,12 @@ pub enum HookAction {
     PromotePttToToggle,
     ToggleDictation,
     CancelDictation,
+    /// The hold key turned out to be part of a system shortcut (Alt+Tab): drop the dictation
+    /// and hand both keys back to Windows.
+    CancelAndReplay {
+        modifier: PhysicalKey,
+        key: PhysicalKey,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -405,6 +431,7 @@ pub struct HookStateMachine {
     held: HashSet<PhysicalKey>,
     suppressed_keys: HashSet<PhysicalKey>,
     ptt_started_at: Option<Instant>,
+    translate_started_at: Option<Instant>,
     wait_toggle_release: bool,
 }
 
@@ -428,6 +455,7 @@ impl HookStateMachine {
             held: HashSet::new(),
             suppressed_keys: HashSet::new(),
             ptt_started_at: None,
+            translate_started_at: None,
             wait_toggle_release: false,
         }
     }
@@ -448,13 +476,40 @@ impl HookStateMachine {
         self.translate = translate;
     }
 
-    pub fn set_suspended(&mut self, suspended: bool) {
-        if self.suspended != suspended {
-            self.suspended = suspended;
-            self.held.clear();
-            self.suppressed_keys.clear();
-            self.wait_toggle_release = false;
+    /// Pauses all hotkeys, for example while a new one is being recorded in Settings.
+    /// Returns the stop action for a key that was being held.
+    pub fn set_suspended(&mut self, suspended: bool) -> Option<HookAction> {
+        if self.suspended == suspended {
+            return None;
         }
+        self.suspended = suspended;
+        self.release_all()
+    }
+
+    /// Forgets every held key. Windows sends no key-up events to the app while the lock screen or
+    /// an administrator prompt is showing, so a held key would otherwise look pressed forever.
+    pub fn release_all(&mut self) -> Option<HookAction> {
+        self.held.clear();
+        self.suppressed_keys.clear();
+        self.wait_toggle_release = false;
+        self.ptt_started_at = None;
+        self.translate_started_at = None;
+        let action = match self.session_state {
+            HookSessionState::PttHeld => Some(HookAction::StopPtt),
+            HookSessionState::TranslateHeld => Some(HookAction::StopTranslate),
+            HookSessionState::Idle | HookSessionState::HandsFreeActive => None,
+        };
+        if action.is_some() {
+            self.session_state = HookSessionState::Idle;
+        }
+        action
+    }
+
+    /// Drops held keys that `is_down` reports as released. Keys hidden from Windows by this hook
+    /// are skipped, because Windows does not know their real state.
+    pub fn forget_released_keys(&mut self, is_down: impl Fn(PhysicalKey) -> bool) {
+        let suppressed = &self.suppressed_keys;
+        self.held.retain(|&k| suppressed.contains(&k) || is_down(k));
     }
 
     pub fn set_escape_enabled(&mut self, enabled: bool) {
@@ -467,8 +522,28 @@ impl HookStateMachine {
     pub fn reset_active_state(&mut self) {
         self.session_state = HookSessionState::Idle;
         self.ptt_started_at = None;
+        self.translate_started_at = None;
         self.escape_enabled = false;
-        self.wait_toggle_release = false;
+        // While the chord is still down, the next key press must not count as a new toggle.
+        self.wait_toggle_release = self.wait_toggle_release && self.matches_toggle();
+    }
+
+    /// The Alt or Windows key that is held on its own as the hold-to-talk key and was pressed only
+    /// a moment ago. Right Alt is left out: it types characters on many layouts, not shortcuts.
+    fn recent_system_modifier(&self, now: Instant) -> Option<PhysicalKey> {
+        let (shortcut, started) = match self.session_state {
+            HookSessionState::PttHeld => (&self.ptt, self.ptt_started_at),
+            HookSessionState::TranslateHeld => (&self.translate, self.translate_started_at),
+            _ => return None,
+        };
+        if now.saturating_duration_since(started?) > SYSTEM_CHORD_WINDOW
+            || !shortcut.as_ref()?.is_single_standalone_key()
+        {
+            return None;
+        }
+        [PhysicalKey::LeftAlt, PhysicalKey::LeftWin, PhysicalKey::RightWin]
+            .into_iter()
+            .find(|k| self.held.contains(k) && self.suppressed_keys.contains(k))
     }
 
     fn matches_ptt(&self) -> bool {
@@ -549,6 +624,18 @@ impl HookStateMachine {
                 return self.record_down_outcome(key, Some(HookAction::CancelDictation), true);
             }
 
+            if !KeyMatcher::Exact(key).is_modifier() && !self.matches_toggle() {
+                if let Some(modifier) = self.recent_system_modifier(now) {
+                    self.reset_active_state();
+                    // Windows sees the replayed key-down, so it must also see the real key-up.
+                    self.suppressed_keys.remove(&modifier);
+                    return HookOutcome {
+                        action: Some(HookAction::CancelAndReplay { modifier, key }),
+                        suppress_event: true,
+                    };
+                }
+            }
+
             // Check Toggle first so Right Ctrl+Right Alt also promotes a just-started Right Alt hold
             if self.matches_toggle() {
                 if self.wait_toggle_release {
@@ -582,8 +669,16 @@ impl HookStateMachine {
                 return self.record_down_outcome(key, Some(HookAction::ToggleDictation), true);
             }
 
-            if self.session_state == HookSessionState::Idle && self.matches_translate() {
+            // Only a key of the shortcut itself may start it, not any key typed while it is held.
+            let part_of = |shortcut: &Option<ParsedShortcut>| {
+                shortcut
+                    .as_ref()
+                    .is_some_and(|s| s.matchers.iter().any(|m| m.matches_key(key)))
+            };
+            let idle = self.session_state == HookSessionState::Idle;
+            if idle && part_of(&self.translate) && self.matches_translate() {
                 self.session_state = HookSessionState::TranslateHeld;
+                self.translate_started_at = Some(now);
                 let suppress = self.should_suppress_single_translate_key(key)
                     || self
                         .translate
@@ -592,7 +687,7 @@ impl HookStateMachine {
                 return self.record_down_outcome(key, Some(HookAction::StartTranslate), suppress);
             }
 
-            if self.session_state == HookSessionState::Idle && self.matches_ptt() {
+            if idle && part_of(&self.ptt) && self.matches_ptt() {
                 self.session_state = HookSessionState::PttHeld;
                 self.ptt_started_at = Some(now);
                 let suppress = self.should_suppress_single_ptt_key(key)
@@ -617,6 +712,7 @@ impl HookStateMachine {
 
         if self.session_state == HookSessionState::TranslateHeld && !self.matches_translate() {
             self.session_state = HookSessionState::Idle;
+            self.translate_started_at = None;
             return HookOutcome {
                 action: Some(HookAction::StopTranslate),
                 suppress_event,
@@ -640,59 +736,92 @@ impl HookStateMachine {
 }
 
 pub struct HotkeyController {
-    active_trigger: Mutex<ActiveTrigger>,
-    registered_ptt: Mutex<Option<String>>,
-    registered_toggle: Mutex<Option<String>>,
-    registered_translate: Mutex<Option<String>>,
     hook_state: Arc<Mutex<HookStateMachine>>,
+    commands: mpsc::UnboundedSender<HotkeyCommand>,
     #[cfg(windows)]
     hook_started: Mutex<bool>,
 }
 
-impl Default for HotkeyController {
-    fn default() -> Self {
-        Self {
-            active_trigger: Mutex::new(ActiveTrigger::None),
-            registered_ptt: Mutex::new(None),
-            registered_toggle: Mutex::new(None),
-            registered_translate: Mutex::new(None),
+impl HotkeyController {
+    /// The receiver must be drained by one task, which keeps start and stop in order.
+    pub fn new() -> (Self, mpsc::UnboundedReceiver<HotkeyCommand>) {
+        let (commands, receiver) = mpsc::unbounded_channel();
+        let controller = Self {
             hook_state: Arc::new(Mutex::new(HookStateMachine::with_translate(None, None, None))),
+            commands,
             #[cfg(windows)]
             hook_started: Mutex::new(false),
-        }
-    }
-}
-
-impl HotkeyController {
-    pub fn active_trigger(&self) -> ActiveTrigger {
-        *self.active_trigger.lock().unwrap()
+        };
+        (controller, receiver)
     }
 
-    pub fn set_active_trigger(&self, trig: ActiveTrigger) {
-        *self.active_trigger.lock().unwrap() = trig;
+    pub fn send(&self, command: HotkeyCommand) {
+        let _ = self.commands.send(command);
     }
 
-    pub fn clear_if_matches(&self, expected: ActiveTrigger) {
-        let mut guard = self.active_trigger.lock().unwrap();
-        if *guard == expected {
-            *guard = ActiveTrigger::None;
-        }
-    }
-
+    /// Back to idle, for example when a dictation could not start.
     pub fn reset(&self) {
-        *self.active_trigger.lock().unwrap() = ActiveTrigger::None;
         if let Ok(mut hs) = self.hook_state.lock() {
             hs.reset_active_state();
         }
     }
 
     pub fn set_suspended(&self, suspended: bool) {
-        if let Ok(mut hs) = self.hook_state.lock() {
-            hs.set_suspended(suspended);
+        let action = self
+            .hook_state
+            .lock()
+            .ok()
+            .and_then(|mut hs| hs.set_suspended(suspended));
+        self.send_action(action);
+    }
+
+    /// Ends a held dictation whose key-up event can no longer arrive.
+    pub fn release_all(&self) {
+        let action = self
+            .hook_state
+            .lock()
+            .ok()
+            .and_then(|mut hs| hs.release_all());
+        self.send_action(action);
+    }
+
+    fn send_action(&self, action: Option<HookAction>) {
+        if let Some(action) = action {
+            self.send(command_for(action));
         }
     }
 }
 
+fn command_for(action: HookAction) -> HotkeyCommand {
+    match action {
+        HookAction::StartPtt => HotkeyCommand::Start(ActiveTrigger::PushToTalk),
+        HookAction::StopPtt => HotkeyCommand::Stop(ActiveTrigger::PushToTalk),
+        HookAction::StartTranslate => HotkeyCommand::Start(ActiveTrigger::Translate),
+        HookAction::StopTranslate => HotkeyCommand::Stop(ActiveTrigger::Translate),
+        HookAction::PromotePttToToggle => HotkeyCommand::Promote,
+        HookAction::ToggleDictation => HotkeyCommand::Toggle,
+        HookAction::CancelDictation | HookAction::CancelAndReplay { .. } => HotkeyCommand::Cancel,
+    }
+}
+
+/// False while Windows shows the lock screen or an administrator prompt, when this app receives
+/// no keyboard events.
+pub fn input_desktop_available() -> bool {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::StationsAndDesktops::{
+            CloseDesktop, OpenInputDesktop, DESKTOP_READOBJECTS,
+        };
+        let desktop = OpenInputDesktop(0, 0, DESKTOP_READOBJECTS);
+        if desktop.is_null() {
+            return false;
+        }
+        CloseDesktop(desktop);
+    }
+    true
+}
+
+#[cfg(not(windows))]
 fn has_display_server() -> bool {
     #[cfg(target_os = "linux")]
     {
@@ -719,10 +848,9 @@ pub fn register_escape_cancel(app: &AppHandle) {
             if !app.global_shortcut().is_registered(esc) {
                 let _ = app.global_shortcut().on_shortcut(esc, |app_handle, _, event| {
                     if event.state == ShortcutState::Pressed {
-                        let handle = app_handle.clone();
-                        tauri::async_runtime::spawn(async move {
-                            crate::hotkey_cancel_dictation(handle).await;
-                        });
+                        app_handle
+                            .state::<HotkeyController>()
+                            .send(HotkeyCommand::Cancel);
                     }
                 });
             }
@@ -750,65 +878,6 @@ pub fn unregister_escape_cancel(app: &AppHandle) {
 }
 
 #[cfg(windows)]
-fn dispatch_hook_action(app_handle: &AppHandle, action: HookAction) {
-    let ctrl = app_handle.state::<HotkeyController>();
-    match action {
-        HookAction::StartPtt => {
-            if ctrl.active_trigger() == ActiveTrigger::None {
-                ctrl.set_active_trigger(ActiveTrigger::PushToTalk);
-                let handle = app_handle.clone();
-                tauri::async_runtime::spawn(async move {
-                    crate::hotkey_start_dictation(handle, ActiveTrigger::PushToTalk).await;
-                });
-            }
-        }
-        HookAction::StopPtt => {
-            if ctrl.active_trigger() == ActiveTrigger::PushToTalk {
-                ctrl.clear_if_matches(ActiveTrigger::PushToTalk);
-                let handle = app_handle.clone();
-                tauri::async_runtime::spawn(async move {
-                    crate::hotkey_stop_dictation(handle).await;
-                });
-            }
-        }
-        HookAction::StartTranslate => {
-            if ctrl.active_trigger() == ActiveTrigger::None {
-                ctrl.set_active_trigger(ActiveTrigger::Translate);
-                let handle = app_handle.clone();
-                tauri::async_runtime::spawn(async move {
-                    crate::hotkey_start_dictation(handle, ActiveTrigger::Translate).await;
-                });
-            }
-        }
-        HookAction::StopTranslate => {
-            if ctrl.active_trigger() == ActiveTrigger::Translate {
-                ctrl.clear_if_matches(ActiveTrigger::Translate);
-                let handle = app_handle.clone();
-                tauri::async_runtime::spawn(async move {
-                    crate::hotkey_stop_dictation(handle).await;
-                });
-            }
-        }
-        HookAction::PromotePttToToggle => {
-            ctrl.set_active_trigger(ActiveTrigger::Toggle);
-        }
-        HookAction::ToggleDictation => {
-            let handle = app_handle.clone();
-            tauri::async_runtime::spawn(async move {
-                crate::hotkey_toggle_dictation(handle).await;
-            });
-        }
-        HookAction::CancelDictation => {
-            ctrl.reset();
-            let handle = app_handle.clone();
-            tauri::async_runtime::spawn(async move {
-                crate::hotkey_cancel_dictation(handle).await;
-            });
-        }
-    }
-}
-
-#[cfg(windows)]
 mod win_hook {
     use super::*;
     use std::sync::OnceLock;
@@ -822,6 +891,55 @@ mod win_hook {
     }
 
     static HOOK_RUNTIME: OnceLock<HookRuntime> = OnceLock::new();
+
+    fn modifier_vk(key: PhysicalKey) -> Option<VIRTUAL_KEY> {
+        Some(match key {
+            PhysicalKey::LeftCtrl => VK_LCONTROL,
+            PhysicalKey::RightCtrl => VK_RCONTROL,
+            PhysicalKey::LeftAlt => VK_LMENU,
+            PhysicalKey::RightAlt => VK_RMENU,
+            PhysicalKey::LeftShift => VK_LSHIFT,
+            PhysicalKey::RightShift => VK_RSHIFT,
+            PhysicalKey::LeftWin => VK_LWIN,
+            PhysicalKey::RightWin => VK_RWIN,
+            _ => return None,
+        })
+    }
+
+    /// Presses `modifier` and then the key of `event` for Windows. The physical key-up events
+    /// follow later and pass through the hook normally.
+    unsafe fn replay_chord(modifier: PhysicalKey, event: &KBDLLHOOKSTRUCT) {
+        let Some(modifier_vk) = modifier_vk(modifier) else {
+            return;
+        };
+        let key_down = |vk: VIRTUAL_KEY, scan: u16, extended: bool| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: scan,
+                    dwFlags: if extended { KEYEVENTF_EXTENDEDKEY } else { 0 },
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        let modifier_scan = MapVirtualKeyW(modifier_vk as u32, MAPVK_VK_TO_VSC) as u16;
+        let is_win = matches!(modifier, PhysicalKey::LeftWin | PhysicalKey::RightWin);
+        let inputs = [
+            key_down(modifier_vk, modifier_scan, is_win),
+            key_down(
+                event.vkCode as VIRTUAL_KEY,
+                event.scanCode as u16,
+                (event.flags & LLKHF_EXTENDED) != 0,
+            ),
+        ];
+        SendInput(
+            inputs.len() as u32,
+            inputs.as_ptr(),
+            std::mem::size_of::<INPUT>() as i32,
+        );
+    }
 
     fn map_vk_to_physical_key(vk: u32, flags: u32) -> Option<PhysicalKey> {
         let extended = (flags & LLKHF_EXTENDED) != 0;
@@ -914,6 +1032,15 @@ mod win_hook {
                         if let Some(rt) = HOOK_RUNTIME.get() {
                             let outcome = {
                                 if let Ok(mut guard) = rt.state.lock() {
+                                    if down {
+                                        // Win+L, Ctrl+Alt+Del and admin prompts swallow key-ups.
+                                        // Without this the hotkeys stay dead afterwards.
+                                        guard.forget_released_keys(|k| {
+                                            modifier_vk(k).is_none_or(|vk| {
+                                                (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0
+                                            })
+                                        });
+                                    }
                                     guard.on_key_event(phys_key, down, Instant::now())
                                 } else {
                                     HookOutcome {
@@ -923,7 +1050,12 @@ mod win_hook {
                                 }
                             };
                             if let Some(action) = outcome.action {
-                                dispatch_hook_action(&rt.app_handle, action);
+                                rt.app_handle
+                                    .state::<HotkeyController>()
+                                    .send(command_for(action));
+                                if let HookAction::CancelAndReplay { modifier, .. } = action {
+                                    replay_chord(modifier, kb);
+                                }
                             }
                             if outcome.suppress_event {
                                 return 1;
@@ -966,35 +1098,30 @@ mod win_hook {
     }
 }
 
-pub fn sync_shortcuts(app: &AppHandle, config: &AppConfig) -> Result<(), String> {
-    let ptt_parsed = parse_shortcut(&config.push_to_talk_shortcut)?;
-    let toggle_parsed = parse_shortcut(&config.toggle_shortcut)?;
-    let translate_parsed = parse_shortcut(&config.translate_shortcut)?;
-
-    if ptt_parsed.canonical.eq_ignore_ascii_case(&toggle_parsed.canonical)
-        || ptt_parsed.canonical.eq_ignore_ascii_case(&translate_parsed.canonical)
-        || toggle_parsed.canonical.eq_ignore_ascii_case(&translate_parsed.canonical)
-    {
+/// Checks all three shortcuts together, so that settings are only saved when they can be used.
+pub fn validate_shortcuts(config: &AppConfig) -> Result<[ParsedShortcut; 3], String> {
+    let ptt = parse_shortcut(&config.push_to_talk_shortcut)?;
+    let toggle = parse_shortcut(&config.toggle_shortcut)?;
+    let translate = parse_shortcut(&config.translate_shortcut)?;
+    let same = |a: &ParsedShortcut, b: &ParsedShortcut| a.canonical.eq_ignore_ascii_case(&b.canonical);
+    if same(&ptt, &toggle) || same(&ptt, &translate) || same(&toggle, &translate) {
         return Err("Push-to-Talk, Hands-Free, and Translate hotkeys must be different".into());
     }
+    Ok([ptt, toggle, translate])
+}
 
+pub fn sync_shortcuts(app: &AppHandle, config: &AppConfig) -> Result<(), String> {
+    let [ptt, toggle, translate] = validate_shortcuts(config)?;
     let ctrl = app.state::<HotkeyController>();
-    {
-        let mut hs = ctrl.hook_state.lock().unwrap();
-        hs.update_all_shortcuts(
-            Some(ptt_parsed.clone()),
-            Some(toggle_parsed.clone()),
-            Some(translate_parsed.clone()),
-        );
-    }
-    *ctrl.registered_ptt.lock().unwrap() = Some(ptt_parsed.canonical.clone());
-    *ctrl.registered_toggle.lock().unwrap() = Some(toggle_parsed.canonical.clone());
-    *ctrl.registered_translate.lock().unwrap() = Some(translate_parsed.canonical.clone());
+    ctrl.hook_state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .update_all_shortcuts(Some(ptt.clone()), Some(toggle.clone()), Some(translate.clone()));
 
     #[cfg(windows)]
     {
         win_hook::ensure_started(app, Arc::clone(&ctrl.hook_state));
-        return Ok(());
+        Ok(())
     }
 
     #[cfg(not(windows))]
@@ -1002,73 +1129,51 @@ pub fn sync_shortcuts(app: &AppHandle, config: &AppConfig) -> Result<(), String>
         if !has_display_server() {
             return Ok(());
         }
-
-        let manager = app.global_shortcut();
-        let _ = manager.unregister_all();
-
-        // Non-Windows X11/macOS builds only register standard key+modifier shortcuts via global_shortcut;
-        // modifier-only / sided keys like Right Alt use Windows' WH_KEYBOARD_LL hook.
-        if !ptt_parsed.requires_native_hook() {
-            let ptt_sc: Shortcut = ptt_parsed
-                .canonical
-                .parse()
-                .map_err(|e| format!("Invalid shortcut '{}': {e}", ptt_parsed.canonical))?;
-            manager
-                .on_shortcut(ptt_sc, |app_handle, _, event| {
-                    let ctrl = app_handle.state::<HotkeyController>();
-                    let handle = app_handle.clone();
-                    match event.state {
-                        ShortcutState::Pressed => {
-                            if ctrl.active_trigger() == ActiveTrigger::None {
-                                ctrl.set_active_trigger(ActiveTrigger::PushToTalk);
-                                tauri::async_runtime::spawn(async move {
-                                    crate::hotkey_start_dictation(handle, ActiveTrigger::PushToTalk)
-                                        .await;
-                                });
-                            }
-                        }
-                        ShortcutState::Released => {
-                            if ctrl.active_trigger() == ActiveTrigger::PushToTalk {
-                                ctrl.clear_if_matches(ActiveTrigger::PushToTalk);
-                                tauri::async_runtime::spawn(async move {
-                                    crate::hotkey_stop_dictation(handle).await;
-                                });
-                            }
-                        }
-                    }
-                })
-                .map_err(|e| format!("Could not register '{}': {e}", ptt_parsed.canonical))?;
-        } else {
-            tracing::info!(
-                "Push-to-Talk '{}' uses native keyboard hook (active on Windows)",
-                ptt_parsed.canonical
-            );
-        }
-
-        if !toggle_parsed.requires_native_hook() {
-            let toggle_sc: Shortcut = toggle_parsed
-                .canonical
-                .parse()
-                .map_err(|e| format!("Invalid shortcut '{}': {e}", toggle_parsed.canonical))?;
-            manager
-                .on_shortcut(toggle_sc, |app_handle, _, event| {
-                    if event.state == ShortcutState::Pressed {
-                        let handle = app_handle.clone();
-                        tauri::async_runtime::spawn(async move {
-                            crate::hotkey_toggle_dictation(handle).await;
-                        });
-                    }
-                })
-                .map_err(|e| format!("Could not register '{}': {e}", toggle_parsed.canonical))?;
-        } else {
-            tracing::info!(
-                "Hands-Free '{}' uses native keyboard hook (active on Windows)",
-                toggle_parsed.canonical
-            );
-        }
-
-        Ok(())
+        let _ = app.global_shortcut().unregister_all();
+        register_global(
+            app,
+            &ptt,
+            HotkeyCommand::Start(ActiveTrigger::PushToTalk),
+            Some(HotkeyCommand::Stop(ActiveTrigger::PushToTalk)),
+        )?;
+        register_global(app, &toggle, HotkeyCommand::Toggle, None)?;
+        register_global(
+            app,
+            &translate,
+            HotkeyCommand::Start(ActiveTrigger::Translate),
+            Some(HotkeyCommand::Stop(ActiveTrigger::Translate)),
+        )
     }
+}
+
+/// macOS and Linux can only register ordinary key combinations. Modifier-only and left/right
+/// specific shortcuts need the Windows keyboard hook and are skipped here.
+#[cfg(not(windows))]
+fn register_global(
+    app: &AppHandle,
+    parsed: &ParsedShortcut,
+    pressed: HotkeyCommand,
+    released: Option<HotkeyCommand>,
+) -> Result<(), String> {
+    let name = &parsed.canonical;
+    if parsed.requires_native_hook() {
+        tracing::info!("Shortcut '{name}' only works on Windows");
+        return Ok(());
+    }
+    let shortcut: Shortcut = name
+        .parse()
+        .map_err(|e| format!("Invalid shortcut '{name}': {e}"))?;
+    app.global_shortcut()
+        .on_shortcut(shortcut, move |app_handle, _, event| {
+            let command = match event.state {
+                ShortcutState::Pressed => Some(pressed),
+                ShortcutState::Released => released,
+            };
+            if let Some(command) = command {
+                app_handle.state::<HotkeyController>().send(command);
+            }
+        })
+        .map_err(|e| format!("Could not register '{name}': {e}"))
 }
 
 #[cfg(test)]
@@ -1241,5 +1346,123 @@ mod tests {
         let ptt_up = sm.on_key_event(PhysicalKey::RightAlt, false, t0 + Duration::from_secs(3));
         assert_eq!(ptt_up.action, Some(HookAction::StopPtt));
         assert!(ptt_up.suppress_event);
+    }
+
+    fn default_machine() -> HookStateMachine {
+        HookStateMachine::with_translate(
+            Some(parse_shortcut("Right Alt").unwrap()),
+            Some(parse_shortcut("Right Ctrl+Right Alt").unwrap()),
+            Some(parse_shortcut("Left Alt").unwrap()),
+        )
+    }
+
+    #[test]
+    fn alt_tab_is_handed_back_to_windows() {
+        let mut sm = default_machine();
+        let t0 = Instant::now();
+        sm.on_key_event(PhysicalKey::LeftAlt, true, t0);
+        let tab = sm.on_key_event(PhysicalKey::Tab, true, t0 + Duration::from_millis(120));
+        assert_eq!(
+            tab.action,
+            Some(HookAction::CancelAndReplay {
+                modifier: PhysicalKey::LeftAlt,
+                key: PhysicalKey::Tab
+            })
+        );
+        assert!(tab.suppress_event, "the replayed key-down takes its place");
+
+        // Real key-ups and a second Tab while Alt is held reach Windows untouched.
+        let later = t0 + Duration::from_millis(300);
+        let events = [
+            (PhysicalKey::Tab, false),
+            (PhysicalKey::Tab, true),
+            (PhysicalKey::Tab, false),
+            (PhysicalKey::LeftAlt, false),
+        ];
+        for (key, down) in events {
+            let o = sm.on_key_event(key, down, later);
+            assert_eq!(o.action, None, "{key:?} {down}");
+            assert!(!o.suppress_event, "{key:?} {down}");
+        }
+        assert_eq!(sm.session_state, HookSessionState::Idle);
+    }
+
+    #[test]
+    fn a_key_pressed_during_a_long_translate_hold_does_not_cancel_it() {
+        let mut sm = default_machine();
+        let t0 = Instant::now();
+        sm.on_key_event(PhysicalKey::LeftAlt, true, t0);
+        let o = sm.on_key_event(PhysicalKey::Tab, true, t0 + Duration::from_secs(3));
+        assert_eq!(o.action, None);
+        assert_eq!(sm.session_state, HookSessionState::TranslateHeld);
+    }
+
+    #[test]
+    fn hotkeys_work_again_after_the_lock_screen_swallowed_key_ups() {
+        let mut sm = default_machine();
+        let t0 = Instant::now();
+        // Win+L locks the PC; neither release is ever seen.
+        sm.on_key_event(PhysicalKey::LeftWin, true, t0);
+        sm.on_key_event(PhysicalKey::Letter(b'L'), true, t0);
+
+        sm.forget_released_keys(|k| !KeyMatcher::Exact(k).is_modifier());
+        let o = sm.on_key_event(PhysicalKey::RightAlt, true, t0 + Duration::from_secs(60));
+        assert_eq!(o.action, Some(HookAction::StartPtt));
+    }
+
+    #[test]
+    fn a_hidden_hold_key_is_not_mistaken_for_a_released_one() {
+        let mut sm = default_machine();
+        let t0 = Instant::now();
+        sm.on_key_event(PhysicalKey::RightAlt, true, t0);
+        // Windows never saw Right Alt go down, so it reports the key as up.
+        sm.forget_released_keys(|_| false);
+        let o = sm.on_key_event(PhysicalKey::RightAlt, false, t0 + Duration::from_secs(1));
+        assert_eq!(o.action, Some(HookAction::StopPtt));
+    }
+
+    #[test]
+    fn losing_the_keyboard_or_suspending_stops_a_held_dictation() {
+        let mut sm = default_machine();
+        let t0 = Instant::now();
+        sm.on_key_event(PhysicalKey::RightAlt, true, t0);
+        assert_eq!(sm.release_all(), Some(HookAction::StopPtt));
+        assert_eq!(sm.release_all(), None);
+
+        sm.on_key_event(PhysicalKey::LeftAlt, true, t0);
+        assert_eq!(sm.set_suspended(true), Some(HookAction::StopTranslate));
+        assert_eq!(sm.set_suspended(false), None);
+        let o = sm.on_key_event(PhysicalKey::RightAlt, true, t0);
+        assert_eq!(o.action, Some(HookAction::StartPtt));
+    }
+
+    #[test]
+    fn failed_start_frees_the_keys_without_toggling_again() {
+        let mut sm = default_machine();
+        let t0 = Instant::now();
+        sm.on_key_event(PhysicalKey::RightCtrl, true, t0);
+        let o = sm.on_key_event(PhysicalKey::RightAlt, true, t0);
+        assert_eq!(o.action, Some(HookAction::ToggleDictation));
+
+        // No microphone: the app resets while the chord is still down.
+        sm.reset_active_state();
+        let c = sm.on_key_event(PhysicalKey::Letter(b'C'), true, t0);
+        assert_eq!(c.action, None);
+        for key in [PhysicalKey::Letter(b'C'), PhysicalKey::RightAlt, PhysicalKey::RightCtrl] {
+            sm.on_key_event(key, false, t0);
+        }
+        let esc = sm.on_key_event(PhysicalKey::Escape, true, t0);
+        assert!(!esc.suppress_event, "Esc belongs to the app in front again");
+        sm.on_key_event(PhysicalKey::Escape, false, t0);
+        let ptt = sm.on_key_event(PhysicalKey::RightAlt, true, t0);
+        assert_eq!(ptt.action, Some(HookAction::StartPtt));
+    }
+
+    #[test]
+    fn clashing_shortcuts_are_rejected_before_saving() {
+        let mut cfg = AppConfig::default();
+        assert!(validate_shortcuts(&cfg).is_ok());
+        cfg.translate_shortcut = "alt right".into();
+        assert!(validate_shortcuts(&cfg).is_err());
     }
 }

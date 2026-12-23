@@ -2,6 +2,9 @@ use arboard::{Clipboard, ImageData};
 use kotha_core::{AppConfig, PasteProfile, PasteStrategy};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 const MODIFIER_WAIT_TIMEOUT: Duration = Duration::from_millis(220);
@@ -25,6 +28,8 @@ pub struct ActiveAppInfo {
 pub enum InsertionStatus {
     Inserted,
     CopiedFallback,
+    /// Neither pasted nor copied. The text is only in the Audio Vault.
+    Failed,
     Empty,
 }
 
@@ -33,6 +38,7 @@ impl InsertionStatus {
         match self {
             Self::Inserted => "Inserted",
             Self::CopiedFallback => "CopiedFallback",
+            Self::Failed => "Failed",
             Self::Empty => "Empty",
         }
     }
@@ -55,13 +61,65 @@ pub enum DirectTypingStep {
     Enter,
 }
 
+#[derive(Debug, Clone, PartialEq)]
 enum ClipboardSnapshot {
     Text(String),
+    /// Formatted text with its plain version, as copied from a browser or Word.
+    Html {
+        html: String,
+        text: String,
+    },
+    /// Files copied in Explorer.
+    Files(Vec<PathBuf>),
     Image {
         width: usize,
         height: usize,
         bytes: Vec<u8>,
     },
+}
+
+/// What was on the clipboard before Justsay put a transcript there.
+#[derive(Debug)]
+struct PendingRestore {
+    id: u64,
+    prior: Option<ClipboardSnapshot>,
+    written: String,
+    seq: Option<u32>,
+}
+
+impl PendingRestore {
+    /// Whether the clipboard still holds the transcript, untouched by the user or another app.
+    fn is_untouched(&self, seq: Option<u32>, text: Option<&str>) -> bool {
+        let same_seq = match (self.seq, seq) {
+            (Some(ours), Some(now)) => ours == now,
+            _ => true,
+        };
+        same_seq && text == Some(self.written.as_str())
+    }
+}
+
+/// Holds the restore that is still due. Pasting and restoring both lock it, so two dictations in
+/// quick succession cannot mix up the clipboard.
+static PENDING_RESTORE: Mutex<Option<PendingRestore>> = Mutex::new(None);
+
+static NEXT_RESTORE_ID: AtomicU64 = AtomicU64::new(1);
+
+fn lock_pending_restore() -> MutexGuard<'static, Option<PendingRestore>> {
+    PENDING_RESTORE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What to put back after the next paste. If the clipboard still holds our previous transcript,
+/// the user's own content is the one saved before that, not the transcript.
+fn prior_for_next_paste(
+    pending: Option<PendingRestore>,
+    seq: Option<u32>,
+    text: Option<&str>,
+    snapshot: impl FnOnce() -> Option<ClipboardSnapshot>,
+) -> Option<ClipboardSnapshot> {
+    match pending {
+        Some(p) if p.is_untouched(seq, text) => p.prior,
+        _ => snapshot(),
+    }
 }
 
 /// Select the best matching `PasteProfile` by checking executable/process/bundle identifier first,
@@ -256,7 +314,7 @@ pub fn inject_text(
 
 fn is_self_overlay_app(app: &ActiveAppInfo) -> bool {
     let title_lower = app.window_title.to_lowercase();
-    title_lower == "kotha hud"
+    title_lower == "justsay hud" || title_lower == "kotha hud"
 }
 
 fn inject_via_clipboard(
@@ -265,33 +323,32 @@ fn inject_via_clipboard(
     profile: &PasteProfile,
     target_display: Option<String>,
 ) -> InsertionOutcome {
+    let failed = |message: String| InsertionOutcome {
+        status: InsertionStatus::Failed,
+        target_app: target_display.clone(),
+        profile_id: profile.id.clone(),
+        strategy_used: "failed".into(),
+        message: Some(message),
+    };
+    let mut pending = lock_pending_restore();
     let mut clipboard = match Clipboard::new() {
         Ok(cb) => cb,
-        Err(e) => {
-            return InsertionOutcome {
-                status: InsertionStatus::CopiedFallback,
-                target_app: target_display,
-                profile_id: profile.id.clone(),
-                strategy_used: "copied_fallback".into(),
-                message: Some(format!("System clipboard unavailable: {e}")),
-            };
-        }
+        Err(e) => return failed(format!("System clipboard unavailable: {e}")),
     };
 
+    let earlier = pending.take();
     let prior = if config.restore_clipboard {
-        snapshot_clipboard(&mut clipboard)
+        let seq = platform::clipboard_sequence_number();
+        let current = earlier.as_ref().and_then(|_| clipboard.get_text().ok());
+        prior_for_next_paste(earlier, seq, current.as_deref(), || {
+            snapshot_clipboard(&mut clipboard)
+        })
     } else {
         None
     };
 
-    if let Err(e) = clipboard.set_text(text.to_string()) {
-        return InsertionOutcome {
-            status: InsertionStatus::CopiedFallback,
-            target_app: target_display,
-            profile_id: profile.id.clone(),
-            strategy_used: "copied_fallback".into(),
-            message: Some(format!("Failed to write transcript to clipboard: {e}")),
-        };
+    if let Err(e) = write_clipboard_text(&mut clipboard, text) {
+        return failed(format!("Could not write to the clipboard: {e}"));
     }
 
     let seq_after_write = platform::clipboard_sequence_number();
@@ -305,15 +362,15 @@ fn inject_via_clipboard(
 
     match platform::send_paste_chord(profile.use_shift_paste) {
         Ok(()) => {
-            if config.restore_clipboard {
-                if let Some(prev) = prior {
-                    spawn_delayed_clipboard_restore(
-                        prev,
-                        text.to_string(),
-                        seq_after_write,
-                        profile.restore_delay_ms,
-                    );
-                }
+            if prior.is_some() {
+                let id = NEXT_RESTORE_ID.fetch_add(1, Ordering::Relaxed);
+                *pending = Some(PendingRestore {
+                    id,
+                    prior,
+                    written: text.to_string(),
+                    seq: seq_after_write,
+                });
+                spawn_delayed_clipboard_restore(id, profile.restore_delay_ms);
             }
             InsertionOutcome {
                 status: InsertionStatus::Inserted,
@@ -342,9 +399,31 @@ fn inject_via_clipboard(
     }
 }
 
+/// Another program can hold the clipboard open for a moment, so one failure is not final.
+fn write_clipboard_text(cb: &mut Clipboard, text: &str) -> Result<(), arboard::Error> {
+    let mut attempts = 0;
+    loop {
+        match cb.set_text(text.to_string()) {
+            Err(_) if attempts < 4 => {
+                attempts += 1;
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            result => return result,
+        }
+    }
+}
+
 fn snapshot_clipboard(cb: &mut Clipboard) -> Option<ClipboardSnapshot> {
+    if let Ok(files) = cb.get().file_list() {
+        if !files.is_empty() {
+            return Some(ClipboardSnapshot::Files(files));
+        }
+    }
     if let Ok(text) = cb.get_text() {
-        return Some(ClipboardSnapshot::Text(text));
+        return Some(match cb.get().html() {
+            Ok(html) if !html.trim().is_empty() => ClipboardSnapshot::Html { html, text },
+            _ => ClipboardSnapshot::Text(text),
+        });
     }
     if let Ok(img) = cb.get_image() {
         return Some(ClipboardSnapshot::Image {
@@ -357,58 +436,47 @@ fn snapshot_clipboard(cb: &mut Clipboard) -> Option<ClipboardSnapshot> {
 }
 
 fn restore_clipboard_snapshot(cb: &mut Clipboard, snap: ClipboardSnapshot) {
-    match snap {
-        ClipboardSnapshot::Text(t) => {
-            let _ = cb.set_text(t);
-        }
+    let result = match snap {
+        ClipboardSnapshot::Text(t) => cb.set_text(t),
+        ClipboardSnapshot::Html { html, text } => cb.set_html(html, Some(text)),
+        ClipboardSnapshot::Files(files) => cb.set().file_list(&files),
         ClipboardSnapshot::Image {
             width,
             height,
             bytes,
-        } => {
-            let img = ImageData {
-                width,
-                height,
-                bytes: Cow::Owned(bytes),
-            };
-            let _ = cb.set_image(img);
-        }
+        } => cb.set_image(ImageData {
+            width,
+            height,
+            bytes: Cow::Owned(bytes),
+        }),
+    };
+    if let Err(e) = result {
+        tracing::warn!("Could not restore the clipboard: {e}");
     }
 }
 
-fn spawn_delayed_clipboard_restore(
-    prior: ClipboardSnapshot,
-    written_text: String,
-    seq_after_write: Option<u32>,
-    delay_ms: u64,
-) {
+fn spawn_delayed_clipboard_restore(id: u64, delay_ms: u64) {
     let wait_ms = delay_ms.max(120);
     std::thread::Builder::new()
         .name("kotha-clipboard-restore".into())
         .spawn(move || {
             std::thread::sleep(Duration::from_millis(wait_ms));
-
-            // On Windows, verify clipboard sequence number hasn't changed externally
-            if let (Some(expected_seq), Some(current_seq)) =
-                (seq_after_write, platform::clipboard_sequence_number())
-            {
-                if current_seq != expected_seq {
-                    tracing::debug!("Clipboard modified externally; skipping restore");
-                    return;
-                }
+            let mut pending = lock_pending_restore();
+            // A newer dictation took over the restore, including the original content.
+            if pending.as_ref().map(|p| p.id) != Some(id) {
+                return;
             }
-
+            let Some(due) = pending.take() else { return };
             let Ok(mut cb) = Clipboard::new() else {
                 return;
             };
-            // On all platforms, verify clipboard text still matches what we wrote
-            match cb.get_text() {
-                Ok(current) if current == written_text => {
-                    restore_clipboard_snapshot(&mut cb, prior);
-                }
-                _ => {
-                    tracing::debug!("Clipboard content changed before restore; skipping");
-                }
+            let seq = platform::clipboard_sequence_number();
+            if !due.is_untouched(seq, cb.get_text().ok().as_deref()) {
+                tracing::debug!("Clipboard changed before restore; leaving it alone");
+                return;
+            }
+            if let Some(prior) = due.prior {
+                restore_clipboard_snapshot(&mut cb, prior);
             }
         })
         .ok();
@@ -739,8 +807,11 @@ pub(crate) mod platform {
                 std::mem::size_of::<INPUT>() as i32,
             )
         };
-        if sent == 0 {
-            Err("SendInput returned 0 (blocked by UIPI or desktop state)".to_string())
+        if (sent as usize) < inputs.len() {
+            Err(format!(
+                "Windows accepted {sent} of {} key events (the target may run as administrator)",
+                inputs.len()
+            ))
         } else {
             Ok(())
         }
@@ -1359,5 +1430,60 @@ mod tests {
         assert_eq!(compute_live_diff("hello wrld", "hello world"), (3, "orld"));
         assert_eq!(compute_live_diff("আম", "আমি বাংলা লিখছি"), (0, "ি বাংলা লিখছি"));
         assert_eq!(compute_live_diff("আমি কথা বলি", "আমি কথা বলছি"), (1, "ছি"));
+    }
+
+    fn pending(prior: &str, written: &str) -> PendingRestore {
+        PendingRestore {
+            id: 1,
+            prior: Some(ClipboardSnapshot::Text(prior.into())),
+            written: written.into(),
+            seq: Some(10),
+        }
+    }
+
+    #[test]
+    fn second_dictation_keeps_the_users_clipboard_not_the_first_transcript() {
+        let text = |s: &str| Some(ClipboardSnapshot::Text(s.into()));
+        let prior = prior_for_next_paste(
+            Some(pending("my notes", "first transcript")),
+            Some(10),
+            Some("first transcript"),
+            || text("first transcript"),
+        );
+        assert_eq!(prior, text("my notes"));
+
+        // The user copied something between the two dictations.
+        let prior = prior_for_next_paste(
+            Some(pending("my notes", "first transcript")),
+            Some(11),
+            Some("new copy"),
+            || text("new copy"),
+        );
+        assert_eq!(prior, text("new copy"));
+    }
+
+    #[test]
+    fn restore_is_skipped_when_anything_else_wrote_to_the_clipboard() {
+        let p = pending("my notes", "transcript");
+        assert!(p.is_untouched(Some(10), Some("transcript")));
+        assert!(!p.is_untouched(Some(12), Some("transcript")));
+        assert!(!p.is_untouched(Some(10), Some("other")));
+        assert!(!p.is_untouched(Some(10), None));
+        assert!(p.is_untouched(None, Some("transcript")), "no sequence numbers on macOS or Linux");
+    }
+
+    #[test]
+    fn own_overlay_is_never_the_paste_target() {
+        let mut app = ActiveAppInfo {
+            process_name: "Justsay.exe".into(),
+            window_title: "Justsay HUD".into(),
+            display_name: String::new(),
+            exe_path: None,
+            hwnd: None,
+            icon_hwnd: None,
+        };
+        assert!(is_self_overlay_app(&app));
+        app.window_title = "Notes".into();
+        assert!(!is_self_overlay_app(&app));
     }
 }
