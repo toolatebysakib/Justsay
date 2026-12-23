@@ -24,6 +24,12 @@ pub fn seal(plain: &str) -> Result<String> {
         return Ok(String::new());
     }
     let bytes = dpapi::protect(plain.as_bytes())?;
+    // The plain key is about to be replaced on disk, so make sure this account can read it back.
+    if dpapi::unprotect(&bytes)? != plain.as_bytes() {
+        return Err(crate::error::KothaError::Config(
+            "Windows could not read back the encrypted API key".into(),
+        ));
+    }
     Ok(format!("{SEALED_PREFIX}{}", BASE64.encode(bytes)))
 }
 

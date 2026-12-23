@@ -12,7 +12,7 @@ use hotkey::{ActiveTrigger, HotkeyCommand, HotkeyController};
 use injector::{ActiveAppInfo, InsertionStatus};
 use kotha_core::{
     default_data_dir, sync_english_vocab_with_hydrogen, test_api_key, transcribe_saved_wav,
-    update_vault_entry_transcript, ApiKeyPool, ApiKeyPublicInfo, AppConfig, AudioVault,
+    update_vault_entry_transcript, ApiKeyPool, KothaError, FailureReason, ApiKeyPublicInfo, AppConfig, AudioVault,
     HydrogenState, HydrogenStatusSnapshot, HydrogenSyncOutcome, KeyTestResult, LiveSession,
     LiveSessionEvent, LiveSessionOptions, LiveTypingMode, PortableConfigBundle, RotationStrategy,
     SessionSetupOptions, TranscriptionMode, VadMode, VaultEntry, GEMINI_TRANSCRIBE_LIVE_MODEL_ID,
@@ -626,7 +626,12 @@ async fn start_dictation_internal(
     ) {
         Ok(s) => s,
         Err(e) => {
-            let msg = e.to_string();
+            // The pill has room for a few words; the click on it opens the app.
+            let msg = match e {
+                KothaError::NoApiKeys => "Add an API key".to_string(),
+                KothaError::Io(_) => "Cannot save recordings".to_string(),
+                e => e.to_string(),
+            };
             let mut err_hud = HudStatePayload::idle(&cfg);
             err_hud.status = HudStatus::Error;
             err_hud.target_app = target_name;
@@ -679,7 +684,12 @@ async fn start_dictation_internal(
 
     sound_fx::play(sound_fx::SoundCue::Start, cfg.sound_effects_enabled);
 
-    let live_typing_mode = cfg.live_typing_mode;
+    // Typing the original words live, only to delete them again for the translation, is pointless.
+    let live_typing_mode = if translate_mode {
+        LiveTypingMode::Off
+    } else {
+        cfg.live_typing_mode
+    };
     let live_typed_text = Arc::new(Mutex::new(String::new()));
     let live_typed_for_events = live_typed_text.clone();
     let live_typing_active = !is_test_pad && live_typing_mode != LiveTypingMode::Off;
@@ -926,9 +936,23 @@ fn watch_for_lost_key_release(app: AppHandle, generation: u64) {
     });
 }
 
+/// Below this level the recording holds no sound at all, not even room noise: the microphone is
+/// muted, or Windows does not let the app use it.
+const SILENT_MICROPHONE_DBFS: f32 = -80.0;
+
+fn not_transcribed_message(failure: Option<FailureReason>) -> &'static str {
+    match failure {
+        Some(FailureReason::KeyRejected) => "API key rejected, audio saved",
+        Some(FailureReason::LimitReached) => "Key limit reached, audio saved",
+        Some(FailureReason::NoConnection) | None => "No connection, audio saved",
+    }
+}
+
 /// A dictation whose microphone is off and whose transcript is still on its way.
 struct StoppedDictation {
     active: ActiveDictation,
+    /// The window in front when the user stopped speaking.
+    window_at_stop: Option<isize>,
     cfg: AppConfig,
     generation: u64,
     hud: HudStatePayload,
@@ -953,6 +977,7 @@ async fn stop_recording(app: &AppHandle, state: &AppState) -> Result<StoppedDict
         .ok()
         .and_then(|mut g| g.take())
         .ok_or_else(|| "No active dictation session.".to_string())?;
+    let window_at_stop = injector::detect_foreground_app().and_then(|a| a.hwnd);
 
     let cfg = state.current_config();
     sound_fx::play(sound_fx::SoundCue::End, cfg.sound_effects_enabled);
@@ -980,6 +1005,7 @@ async fn stop_recording(app: &AppHandle, state: &AppState) -> Result<StoppedDict
 
     Ok(StoppedDictation {
         active,
+        window_at_stop,
         cfg,
         generation,
         hud,
@@ -992,7 +1018,8 @@ async fn finish_dictation(
     stopped: StoppedDictation,
 ) -> Result<DictationStopResult, String> {
     let StoppedDictation {
-        active,
+        mut active,
+        window_at_stop,
         cfg,
         generation: gen,
         hud: previous_hud,
@@ -1010,7 +1037,14 @@ async fn finish_dictation(
     } else {
         live_session.finish().await
     };
-    active.event_task.abort();
+    // Live typing may be in the middle of a word. Cutting it off here would leave typed text that
+    // nothing knows about, and the same words would then be typed a second time.
+    if tokio::time::timeout(Duration::from_secs(3), &mut active.event_task)
+        .await
+        .is_err()
+    {
+        active.event_task.abort();
+    }
 
     let outcome = match outcome_res {
         Ok(o) => o,
@@ -1068,11 +1102,13 @@ async fn finish_dictation(
         hud_status = HudStatus::Error;
         if outcome.incomplete {
             insertion_status = "NotTranscribed".to_string();
-            hud_msg = Some("Offline, saved to Vault".to_string());
+            hud_msg = Some(not_transcribed_message(outcome.failure).to_string());
             hide_delay_ms = 3200;
         } else {
             hud_msg = Some(if outcome.duration_ms < 250 {
                 "Too short".to_string()
+            } else if outcome.duration_ms >= 1000 && outcome.rms_dbfs < SILENT_MICROPHONE_DBFS {
+                "Microphone is silent".to_string()
             } else {
                 "No speech".to_string()
             });
@@ -1090,9 +1126,9 @@ async fn finish_dictation(
             .map(|g| g.clone())
             .unwrap_or_default();
 
-        let applied_via_delta = if active.live_typing_mode != LiveTypingMode::Off
-            && !already_typed.is_empty()
-        {
+        let partly_typed =
+            active.live_typing_mode != LiveTypingMode::Off && !already_typed.is_empty();
+        let applied_via_delta = if partly_typed {
             let target_hwnd = active.target_app.as_ref().and_then(|a| a.hwnd);
             let shift_enter = active
                 .target_app
@@ -1129,8 +1165,27 @@ async fn finish_dictation(
             let text_for_inject = processed_text.clone();
             let cfg_for_inject = cfg.clone();
             let fallback_app = active.target_app.clone();
+            let expected_windows: Vec<isize> = fallback_app
+                .as_ref()
+                .and_then(|a| a.hwnd)
+                .into_iter()
+                .chain(window_at_stop)
+                .collect();
             let inj = tokio::task::spawn_blocking(move || {
-                injector::inject_text(&text_for_inject, &cfg_for_inject, fallback_app.as_ref())
+                if partly_typed {
+                    // Part of the text is already in the window. Pasting all of it would repeat it.
+                    return injector::copy_instead_of_pasting(
+                        &text_for_inject,
+                        fallback_app.map(|a| a.display_name),
+                        "The typed draft could not be corrected",
+                    );
+                }
+                injector::inject_text(
+                    &text_for_inject,
+                    &cfg_for_inject,
+                    fallback_app.as_ref(),
+                    &expected_windows,
+                )
             })
             .await;
             // A crash while pasting must not lose the transcript: it still goes to the Vault.
@@ -1159,8 +1214,8 @@ async fn finish_dictation(
                 }
                 InsertionStatus::CopiedFallback => {
                     hud_status = HudStatus::CopiedFallback;
-                    hud_msg = Some("Copied".to_string());
-                    hide_delay_ms = 1400;
+                    hud_msg = Some("Copied, press Ctrl+V".to_string());
+                    hide_delay_ms = 3200;
                 }
                 InsertionStatus::Failed => {
                     hud_status = HudStatus::Error;
@@ -1172,6 +1227,9 @@ async fn finish_dictation(
                 }
             }
         }
+    }
+    if hud_status == HudStatus::CopiedFallback && outcome.incomplete {
+        hud_msg = Some("Copied, but part is missing".to_string());
     }
     if hud_status == HudStatus::Inserted && (outcome.incomplete || translation_failed) {
         hud_status = HudStatus::Error;
@@ -1910,6 +1968,19 @@ async fn retranscribe_vault_entry(
     } else {
         cfg.apply_snippets(replay.transcript.trim())
     };
+    // A failed retry must not replace a transcript that is already there.
+    if !entry.transcript.trim().is_empty() {
+        if final_text.is_empty() {
+            return Err("No speech was found this time. The old transcript is kept.".to_string());
+        }
+        if !replay.complete {
+            return Err("Only part could be transcribed. The old transcript is kept.".to_string());
+        }
+    }
+    // This took a while: the user may have deleted the recording meanwhile.
+    if !matches!(state.vault.get_entry(&id), Ok(Some(_))) {
+        return Err("This recording was deleted.".to_string());
+    }
     entry.mode = cfg.transcription_mode;
     update_vault_entry_transcript(
         &state.vault,

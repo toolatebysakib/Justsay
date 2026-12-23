@@ -546,6 +546,17 @@ impl HookStateMachine {
             .find(|k| self.held.contains(k) && self.suppressed_keys.contains(k))
     }
 
+    /// Whether every held key belongs to one shortcut of several keys that is still incomplete.
+    fn may_become_shortcut(&self) -> bool {
+        [&self.ptt, &self.toggle, &self.translate]
+            .into_iter()
+            .flatten()
+            .any(|s| {
+                s.matchers.len() > 1
+                    && self.held.iter().all(|&k| s.matchers.iter().any(|m| m.matches_key(k)))
+            })
+    }
+
     fn matches_ptt(&self) -> bool {
         self.ptt
             .as_ref()
@@ -624,7 +635,8 @@ impl HookStateMachine {
                 return self.record_down_outcome(key, Some(HookAction::CancelDictation), true);
             }
 
-            if !KeyMatcher::Exact(key).is_modifier() && !self.matches_toggle() {
+            // Includes Alt+Shift, which switches the keyboard language.
+            if !self.matches_toggle() && !self.may_become_shortcut() {
                 if let Some(modifier) = self.recent_system_modifier(now) {
                     self.reset_active_state();
                     // Windows sees the replayed key-down, so it must also see the real key-up.
@@ -1081,6 +1093,12 @@ mod win_hook {
         std::thread::Builder::new()
             .name("kotha-ll-keyboard-hook".into())
             .spawn(|| unsafe {
+                // Windows drops a hook that answers too slowly. During a video render every core
+                // is busy, and a normal thread may have to wait too long for its turn.
+                use windows_sys::Win32::System::Threading::{
+                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
+                };
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
                 let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), std::ptr::null_mut(), 0);
                 if hook.is_null() {
                     tracing::error!("Failed to install Windows WH_KEYBOARD_LL hook");
@@ -1098,25 +1116,33 @@ mod win_hook {
     }
 }
 
-/// Checks all three shortcuts together, so that settings are only saved when they can be used.
-pub fn validate_shortcuts(config: &AppConfig) -> Result<[ParsedShortcut; 3], String> {
+/// Push-to-talk, hands-free and, unless it is turned off, translate.
+pub type Shortcuts = (ParsedShortcut, ParsedShortcut, Option<ParsedShortcut>);
+
+/// Checks all shortcuts together, so that settings are only saved when they can be used.
+/// An empty translate shortcut means the feature is off.
+pub fn validate_shortcuts(config: &AppConfig) -> Result<Shortcuts, String> {
     let ptt = parse_shortcut(&config.push_to_talk_shortcut)?;
     let toggle = parse_shortcut(&config.toggle_shortcut)?;
-    let translate = parse_shortcut(&config.translate_shortcut)?;
+    let translate = match config.translate_shortcut.trim() {
+        "" => None,
+        keys => Some(parse_shortcut(keys)?),
+    };
     let same = |a: &ParsedShortcut, b: &ParsedShortcut| a.canonical.eq_ignore_ascii_case(&b.canonical);
-    if same(&ptt, &toggle) || same(&ptt, &translate) || same(&toggle, &translate) {
+    let clashes = |t: &ParsedShortcut| same(&ptt, t) || same(&toggle, t);
+    if same(&ptt, &toggle) || translate.as_ref().is_some_and(clashes) {
         return Err("Push-to-Talk, Hands-Free, and Translate hotkeys must be different".into());
     }
-    Ok([ptt, toggle, translate])
+    Ok((ptt, toggle, translate))
 }
 
 pub fn sync_shortcuts(app: &AppHandle, config: &AppConfig) -> Result<(), String> {
-    let [ptt, toggle, translate] = validate_shortcuts(config)?;
+    let (ptt, toggle, translate) = validate_shortcuts(config)?;
     let ctrl = app.state::<HotkeyController>();
     ctrl.hook_state
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .update_all_shortcuts(Some(ptt.clone()), Some(toggle.clone()), Some(translate.clone()));
+        .update_all_shortcuts(Some(ptt.clone()), Some(toggle.clone()), translate.clone());
 
     #[cfg(windows)]
     {
@@ -1137,6 +1163,9 @@ pub fn sync_shortcuts(app: &AppHandle, config: &AppConfig) -> Result<(), String>
             Some(HotkeyCommand::Stop(ActiveTrigger::PushToTalk)),
         )?;
         register_global(app, &toggle, HotkeyCommand::Toggle, None)?;
+        let Some(translate) = translate else {
+            return Ok(());
+        };
         register_global(
             app,
             &translate,
@@ -1388,6 +1417,39 @@ mod tests {
     }
 
     #[test]
+    fn alt_shift_still_switches_the_keyboard_language() {
+        let mut sm = default_machine();
+        let t0 = Instant::now();
+        sm.on_key_event(PhysicalKey::LeftAlt, true, t0);
+        let shift = sm.on_key_event(PhysicalKey::LeftShift, true, t0 + Duration::from_millis(60));
+        assert_eq!(
+            shift.action,
+            Some(HookAction::CancelAndReplay {
+                modifier: PhysicalKey::LeftAlt,
+                key: PhysicalKey::LeftShift
+            })
+        );
+        for key in [PhysicalKey::LeftShift, PhysicalKey::LeftAlt] {
+            let up = sm.on_key_event(key, false, t0 + Duration::from_millis(120));
+            assert!(!up.suppress_event && up.action.is_none(), "{key:?}");
+        }
+    }
+
+    #[test]
+    fn a_longer_shortcut_that_starts_with_the_hold_key_can_still_be_completed() {
+        let mut sm = HookStateMachine::with_translate(
+            Some(parse_shortcut("Right Alt").unwrap()),
+            Some(parse_shortcut("Left Alt+Left Ctrl+Space").unwrap()),
+            Some(parse_shortcut("Left Alt").unwrap()),
+        );
+        let t0 = Instant::now();
+        sm.on_key_event(PhysicalKey::LeftAlt, true, t0);
+        assert_eq!(sm.on_key_event(PhysicalKey::LeftCtrl, true, t0).action, None);
+        let space = sm.on_key_event(PhysicalKey::Space, true, t0);
+        assert_eq!(space.action, Some(HookAction::ToggleDictation));
+    }
+
+    #[test]
     fn a_key_pressed_during_a_long_translate_hold_does_not_cancel_it() {
         let mut sm = default_machine();
         let t0 = Instant::now();
@@ -1464,6 +1526,8 @@ mod tests {
         assert!(validate_shortcuts(&cfg).is_ok());
         cfg.translate_shortcut = "alt right".into();
         assert!(validate_shortcuts(&cfg).is_err());
+        cfg.translate_shortcut = " ".into();
+        assert!(validate_shortcuts(&cfg).unwrap().2.is_none(), "empty turns Translate off");
     }
 
     #[test]

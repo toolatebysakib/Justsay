@@ -11,6 +11,7 @@ import {
   onConfigUpdated,
   onHudState,
   setOverlayHitRect,
+  showStudioWindow,
   simulateHudState,
   toggleDictation,
 } from '../lib/tauri';
@@ -136,8 +137,10 @@ export function OverlayApp() {
   }, [isBrowserPreview, syncHitRect]);
 
   const handlePillClick = useCallback(() => {
-    void toggleDictation();
-  }, []);
+    // A missing or rejected key can only be fixed in the app, not by trying again.
+    if (hud.status === 'error' && /\bkey\b/i.test(hud.message ?? '')) void showStudioWindow();
+    else void toggleDictation();
+  }, [hud.status, hud.message]);
 
   const isListening = hud.status === 'listening' || hud.status === 'recovering';
   const isRecovering = hud.status === 'recovering';

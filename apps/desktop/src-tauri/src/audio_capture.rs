@@ -286,7 +286,7 @@ impl AudioCapture {
 
                 let Some(device) = device else {
                     let _ = ready_tx.send(Err(
-                        "No microphone input device found on this system.".to_string(),
+                        "No microphone found".to_string(),
                     ));
                     return;
                 };
@@ -294,9 +294,8 @@ impl AudioCapture {
                 let supported = match device.default_input_config() {
                     Ok(cfg) => cfg,
                     Err(e) => {
-                        let _ = ready_tx.send(Err(format!(
-                            "Failed to read default microphone configuration: {e}"
-                        )));
+                        tracing::warn!("Failed to read default microphone configuration: {e}");
+                        let _ = ready_tx.send(Err("Microphone is not available".to_string()));
                         return;
                     }
                 };
@@ -431,9 +430,8 @@ impl AudioCapture {
                 let stream = match stream_result {
                     Ok(s) => s,
                     Err(e) => {
-                        let _ = ready_tx.send(Err(format!(
-                            "Unable to open microphone input stream: {e}"
-                        )));
+                        tracing::warn!("Unable to open microphone input stream: {e}");
+                        let _ = ready_tx.send(Err("Microphone is blocked or in use".to_string()));
                         return;
                     }
                 };
@@ -475,7 +473,7 @@ impl AudioCapture {
                 // The audio driver is stuck, so waiting for the thread could freeze dictation for
                 // good. It ends by itself once the driver answers.
                 drop(worker);
-                Err("The microphone did not start. Check it in Windows sound settings.".to_string())
+                Err("The microphone did not start".to_string())
             }
         }
     }

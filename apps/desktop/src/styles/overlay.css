@@ -359,6 +359,12 @@ body,
   border-color: rgba(248, 113, 113, 0.55);
 }
 
+/* Messages have to be readable on top of a white document as well as a dark one. */
+.hud-pill.state-error.state-error,
+.hud-pill.state-copied_fallback.state-copied_fallback {
+  background: rgba(20, 20, 23, 0.94);
+}
+
 .hud-pill.state-recovering {
   border-color: rgba(245, 158, 11, 0.6);
 }

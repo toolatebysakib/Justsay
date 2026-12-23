@@ -453,8 +453,19 @@ export function SettingsTab({
             >
               {recordingTarget === 'translate'
                 ? livePreviewTokens || 'Press keys…'
-                : config.translateShortcut ?? 'Left Alt'}
+                : (config.translateShortcut ?? 'Left Alt') || 'Off'}
             </button>
+            {config.translateShortcut !== '' && (
+              <button
+                type="button"
+                className="btn btn-xs btn-ghost"
+                title="Turn the Translate key off, so that Left Alt works normally in other programs"
+                aria-label="Turn the Translate key off"
+                onClick={() => void onUpdateConfig({ ...config, translateShortcut: '' })}
+              >
+                Turn off
+              </button>
+            )}
             {(config.translateShortcut ?? 'Left Alt') !== 'Left Alt' && (
               <button
                 type="button"

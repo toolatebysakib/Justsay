@@ -30,7 +30,7 @@ pub use key_pool::{
 };
 pub use live_client::{
     test_api_key, transcribe_pcm16_with_failover, transcribe_saved_wav,
-    update_vault_entry_transcript, KeyTestResult, LiveSession, LiveSessionEvent,
+    update_vault_entry_transcript, FailureReason, KeyTestResult, LiveSession, LiveSessionEvent,
     LiveSessionOptions, LiveSessionOutcome, ReplayResult,
 };
 pub use protocol::{

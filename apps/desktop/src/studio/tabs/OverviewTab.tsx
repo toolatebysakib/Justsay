@@ -200,9 +200,11 @@ export function OverviewTab({
           <span>
             Hands-Free <kbd className="kbd">{config.toggleShortcut}</kbd>
           </span>
-          <span>
-            Translate <kbd className="kbd">{config.translateShortcut ?? 'Left Alt'}</kbd>
-          </span>
+          {config.translateShortcut !== '' && (
+            <span>
+              Translate <kbd className="kbd">{config.translateShortcut ?? 'Left Alt'}</kbd>
+            </span>
+          )}
           <span>
             Cancel <kbd className="kbd">Esc</kbd>
           </span>

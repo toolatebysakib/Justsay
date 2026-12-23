@@ -458,6 +458,12 @@ export function KeyPoolTab({ keyPool, onKeysChange, onRefresh, onToast }: KeyPoo
                 </p>
               )}
 
+              {!slot.hasKey && slot.lastError && (
+                <p className="slot-status tone-bad" role="status">
+                  The saved key cannot be read on this PC. Paste it again to replace it.
+                </p>
+              )}
+
               {isExpanded && hasDetails && (
                 <p className="slot-error-detail">{slot.lastError}</p>
               )}

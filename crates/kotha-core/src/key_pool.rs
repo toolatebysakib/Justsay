@@ -127,7 +127,7 @@ impl ApiKeyPool {
         if !path.exists() {
             return Ok(Self::new());
         }
-        let raw = std::fs::read_to_string(path)?;
+        let raw = storage::read_text(path)?;
         let mut pool: Self = match serde_json::from_str(&raw) {
             Ok(pool) => pool,
             Err(e) => {
@@ -236,19 +236,6 @@ impl ApiKeyPool {
             .count()
     }
 
-    /// The key in `slot`, if it is enabled and has not been rejected by Google.
-    pub fn usable_key(&self, slot: usize) -> Option<String> {
-        self.slots
-            .iter()
-            .find(|s| {
-                s.slot == slot
-                    && s.enabled
-                    && !s.key.trim().is_empty()
-                    && s.health != KeyHealth::Invalid
-            })
-            .map(|s| s.key.clone())
-    }
-
     /// Expire elapsed cooldowns cleanly before selection.
     pub fn refresh_cooldowns(&mut self, now: DateTime<Utc>) {
         for s in &mut self.slots {
@@ -285,7 +272,9 @@ impl ApiKeyPool {
             .collect();
 
         if candidates.is_empty() {
-            // If all non-invalid keys are in cooldown, pick the one whose cooldown expires earliest
+            // If all non-invalid keys are in cooldown, pick the one whose cooldown expires earliest.
+            // A rejected key is the last resort: one 403 from a proxy or a blocked network must not
+            // disable the only key for good, and the next success marks it healthy again.
             let mut fallback: Vec<&ApiKeySlot> = self
                 .slots
                 .iter()
@@ -293,15 +282,14 @@ impl ApiKeyPool {
                     s.enabled
                         && !s.key.trim().is_empty()
                         && !exclude_slots.contains(&s.slot)
-                        && s.health != KeyHealth::Invalid
                 })
                 .collect();
             if fallback.is_empty() {
                 return Err(KothaError::AllKeysExhausted(
-                    "All configured keys are disabled, invalid, or already failed in this session.".into(),
+                    "All configured keys are disabled or already failed in this session.".into(),
                 ));
             }
-            fallback.sort_by_key(|s| s.cooldown_until.unwrap_or(now));
+            fallback.sort_by_key(|s| (s.health == KeyHealth::Invalid, s.cooldown_until.unwrap_or(now)));
             let picked = fallback[0];
             return Ok((picked.slot, picked.key.clone()));
         }

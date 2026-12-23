@@ -283,14 +283,21 @@ impl AppConfig {
         if !path.exists() {
             return Ok(Self::default());
         }
-        let raw = std::fs::read_to_string(path)?;
+        let raw = storage::read_text(path)?;
         let mut cfg: Self = match serde_json::from_str(&raw) {
             Ok(cfg) => cfg,
-            Err(e) => {
-                tracing::warn!("Settings file is unreadable ({e}); starting with defaults");
-                storage::set_aside_corrupt(path);
-                return Ok(Self::default());
-            }
+            Err(e) => match Self::from_readable_fields(&raw) {
+                Some(cfg) => {
+                    tracing::warn!("Some settings are unreadable ({e}); keeping the others");
+                    storage::backup_damaged(path);
+                    cfg
+                }
+                None => {
+                    tracing::warn!("Settings file is unreadable ({e}); starting with defaults");
+                    storage::set_aside_corrupt(path);
+                    return Ok(Self::default());
+                }
+            },
         };
         if cfg.schema_version < 3 {
             cfg.migrate_v2_to_v3();
@@ -303,6 +310,17 @@ impl AppConfig {
         }
         cfg.sanitize();
         Ok(cfg)
+    }
+
+    /// One value this version does not know must not reset the hotkeys and vocabulary as well.
+    fn from_readable_fields(raw: &str) -> Option<Self> {
+        let mut fields: serde_json::Map<String, serde_json::Value> = serde_json::from_str(raw).ok()?;
+        fields.retain(|name, value| {
+            let mut single = serde_json::Map::new();
+            single.insert(name.clone(), value.clone());
+            serde_json::from_value::<Self>(single.into()).is_ok()
+        });
+        serde_json::from_value(fields.into()).ok()
     }
 
     fn migrate_v2_to_v3(&mut self) {
@@ -522,6 +540,24 @@ mod tests {
         assert_eq!(cfg.push_to_talk_shortcut, "Right Alt");
         assert!(!path.exists());
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn one_unknown_value_does_not_reset_every_setting() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(
+            &path,
+            "\u{feff}{\"schemaVersion\":6,\"hudStyle\":\"from_the_future\",\"pushToTalkShortcut\":\"F8\"}",
+        )
+        .unwrap();
+        let cfg = AppConfig::load_or_default(&path).unwrap();
+        assert_eq!(cfg.push_to_talk_shortcut, "F8");
+        assert_eq!(cfg.hud_style, HudStyle::LiquidMinimal);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2, "the original is kept");
+
+        std::fs::write(&path, [0xff, 0xfe, 0x00, 0x9f]).unwrap();
+        assert!(AppConfig::load_or_default(&path).is_ok(), "bad bytes must not stop the app");
     }
 
     #[test]

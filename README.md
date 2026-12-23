@@ -11,7 +11,7 @@ Real-time multilingual voice dictation for **Windows** — inspired by Wispr Flo
 - **Global Hotkeys:**
   - **Push-to-Talk:** Hold `Right Alt`, speak, release to paste into the active text box (or copy to clipboard).
   - **Hands-Free Toggle:** Press `Right Ctrl + Right Alt` to start, press again to stop.
-  - **Translate:** Hold `Left Alt`, speak, release to paste the translation. `Alt+Tab` and other Alt shortcuts keep working.
+  - **Translate:** Hold `Left Alt`, speak, release to paste the translation. `Alt+Tab` and other Alt shortcuts keep working. If you drag or scroll with Alt in a video editor, turn Translate off in Settings.
   - **Cancel:** Press `Esc` while dictating. The recording is discarded.
 - **Minimal Floating HUD Pill (No Outer Glow):**
   - Clean, compact **Liquid Glass** pill docked at the top center of your screen with **zero outer glow** — looks crisp on both pure white and dark screens.

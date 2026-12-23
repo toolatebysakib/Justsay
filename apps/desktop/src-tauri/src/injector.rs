@@ -236,7 +236,7 @@ pub fn apply_live_text_delta(
 ) -> Result<bool, String> {
     #[cfg(windows)]
     {
-        if !is_same_foreground_window(expected_hwnd) {
+        if !is_same_foreground_window(expected_hwnd) || platform::foreground_blocks_input() {
             return Ok(false);
         }
         let (backspaces, suffix) = compute_live_diff(already_typed, desired);
@@ -257,10 +257,46 @@ pub fn apply_live_text_delta(
     }
 }
 
+/// Whether text may be pasted into the window that is in front now. Transcribing takes a moment, and
+/// the user may have opened another chat or program meanwhile. Unknown windows are allowed, because
+/// only Windows reports them.
+fn is_expected_window(current: Option<isize>, expected: &[isize]) -> bool {
+    match current {
+        Some(hwnd) if !expected.is_empty() => expected.contains(&hwnd),
+        _ => true,
+    }
+}
+
+/// Leaves the text on the clipboard for the user to paste. No restore may follow.
+pub fn copy_instead_of_pasting(
+    text: &str,
+    target_app: Option<String>,
+    reason: &str,
+) -> InsertionOutcome {
+    let mut pending = lock_pending_restore();
+    *pending = None;
+    let written = Clipboard::new().and_then(|mut cb| write_clipboard_text(&mut cb, text));
+    InsertionOutcome {
+        status: match written {
+            Ok(()) => InsertionStatus::CopiedFallback,
+            Err(_) => InsertionStatus::Failed,
+        },
+        target_app,
+        profile_id: "none".into(),
+        strategy_used: "copied_fallback".into(),
+        message: Some(match written {
+            Ok(()) => reason.to_string(),
+            Err(e) => format!("{reason}, and the clipboard is unavailable: {e}"),
+        }),
+    }
+}
+
+/// `expected_windows` are the windows that were in front when the dictation started and stopped.
 pub fn inject_text(
     text: &str,
     config: &AppConfig,
     fallback_app: Option<&ActiveAppInfo>,
+    expected_windows: &[isize],
 ) -> InsertionOutcome {
     if text.trim().is_empty() {
         return InsertionOutcome {
@@ -273,6 +309,15 @@ pub fn inject_text(
     }
 
     let current_app = detect_foreground_app().filter(|a| !is_self_overlay_app(a));
+    let current_hwnd = current_app.as_ref().and_then(|a| a.hwnd);
+    if !is_expected_window(current_hwnd, expected_windows) {
+        let target = fallback_app.map(|a| a.display_name.clone());
+        return copy_instead_of_pasting(text, target, "Another window was opened");
+    }
+    if platform::foreground_blocks_input() {
+        let target = current_app.map(|a| a.display_name);
+        return copy_instead_of_pasting(text, target, "This program runs as administrator");
+    }
     let app_info = current_app.as_ref().or(fallback_app);
     let (proc_name, win_title, target_display) = match app_info {
         Some(a) => (
@@ -501,15 +546,20 @@ fn wait_for_modifiers_release(timeout: Duration) {
 pub(crate) mod platform {
     use super::{build_direct_typing_steps, ActiveAppInfo, DirectTypingStep};
     use std::path::Path;
-    use windows_sys::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM};
+    use windows_sys::Win32::Foundation::{
+        GetLastError, BOOL, CloseHandle, ERROR_ACCESS_DENIED, HANDLE, HWND, LPARAM,
+    };
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+    };
     use windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber;
     use windows_sys::Win32::System::Threading::{
-        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        GetCurrentProcess, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
         PROCESS_QUERY_LIMITED_INFORMATION,
     };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
-        KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC, VIRTUAL_KEY,
+        KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC, VIRTUAL_KEY,
         VK_BACK, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL,
         VK_RETURN, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_V,
     };
@@ -531,6 +581,48 @@ pub(crate) mod platform {
         }
         let fg = unsafe { GetForegroundWindow() };
         !fg.is_null() && (fg as isize) == target
+    }
+
+    /// `None` when Windows gives no clear answer.
+    pub(super) unsafe fn is_elevated(process: HANDLE) -> Option<bool> {
+        let mut token: HANDLE = std::ptr::null_mut();
+        if OpenProcessToken(process, TOKEN_QUERY, &mut token) == 0 {
+            // An ordinary program may not look into one that runs as administrator.
+            return (GetLastError() == ERROR_ACCESS_DENIED).then_some(true);
+        }
+        let mut info = TOKEN_ELEVATION { TokenIsElevated: 0 };
+        let mut len = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            &mut info as *mut TOKEN_ELEVATION as *mut _,
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut len,
+        );
+        CloseHandle(token);
+        (ok != 0).then_some(info.TokenIsElevated != 0)
+    }
+
+    /// Windows ignores simulated keys for programs that run as administrator, and `SendInput`
+    /// reports success all the same, so the transcript would vanish without a message.
+    pub fn foreground_blocks_input() -> bool {
+        unsafe {
+            if is_elevated(GetCurrentProcess()) != Some(false) {
+                return false;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(GetForegroundWindow(), &mut pid);
+            if pid == 0 {
+                return false;
+            }
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if process.is_null() {
+                return false;
+            }
+            let elevated = is_elevated(process);
+            CloseHandle(process);
+            elevated == Some(true)
+        }
     }
 
     unsafe fn query_process_exe(pid: u32) -> Option<(String, String)> {
@@ -768,8 +860,14 @@ pub(crate) mod platform {
         }
     }
 
-    fn vk_input(vk: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS) -> INPUT {
+    pub(super) fn vk_input(vk: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS) -> INPUT {
         let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) as u16 };
+        // Without this flag Windows takes the right-hand Ctrl and Alt for the left-hand ones, and
+        // the key that should be released stays down.
+        let flags = match vk {
+            VK_RCONTROL | VK_RMENU | VK_LWIN | VK_RWIN => flags | KEYEVENTF_EXTENDEDKEY,
+            _ => flags,
+        };
         INPUT {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
@@ -844,6 +942,10 @@ mod platform {
 
     pub fn clipboard_sequence_number() -> Option<u32> {
         None
+    }
+
+    pub fn foreground_blocks_input() -> bool {
+        false
     }
 
     pub fn detect_foreground_app() -> Option<ActiveAppInfo> {
@@ -986,6 +1088,10 @@ mod platform {
 
     pub fn clipboard_sequence_number() -> Option<u32> {
         None
+    }
+
+    pub fn foreground_blocks_input() -> bool {
+        false
     }
 
     pub fn detect_foreground_app() -> Option<ActiveAppInfo> {
@@ -1430,6 +1536,26 @@ mod tests {
         assert_eq!(compute_live_diff("hello wrld", "hello world"), (3, "orld"));
         assert_eq!(compute_live_diff("আম", "আমি বাংলা লিখছি"), (0, "ি বাংলা লিখছি"));
         assert_eq!(compute_live_diff("আমি কথা বলি", "আমি কথা বলছি"), (1, "ছি"));
+    }
+
+    #[test]
+    fn text_is_not_pasted_into_a_window_opened_meanwhile() {
+        assert!(is_expected_window(Some(7), &[7, 9]));
+        assert!(is_expected_window(Some(9), &[7, 9]));
+        assert!(!is_expected_window(Some(8), &[7, 9]));
+        assert!(is_expected_window(Some(8), &[]), "nothing known to compare with");
+        assert!(is_expected_window(None, &[7]));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn right_hand_modifiers_are_released_as_extended_keys() {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+        let flags = |vk| unsafe { platform::vk_input(vk, KEYEVENTF_KEYUP).Anonymous.ki.dwFlags };
+        assert_ne!(flags(VK_RCONTROL) & KEYEVENTF_EXTENDEDKEY, 0);
+        assert_ne!(flags(VK_RMENU) & KEYEVENTF_EXTENDEDKEY, 0);
+        assert_eq!(flags(VK_LCONTROL) & KEYEVENTF_EXTENDEDKEY, 0);
+        assert_eq!(flags(VK_V), KEYEVENTF_KEYUP);
     }
 
     fn pending(prior: &str, written: &str) -> PendingRestore {

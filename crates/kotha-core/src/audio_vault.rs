@@ -404,10 +404,18 @@ impl AudioVault {
         if !path.exists() {
             return Ok(Vec::new());
         }
-        let raw = std::fs::read_to_string(&path)?;
+        let raw = storage::read_text(&path)?;
         let mut idx: VaultIndex = match serde_json::from_str(&raw) {
             Ok(idx) => idx,
             Err(e) => {
+                // One bad entry must not hide the transcripts of all the others.
+                if let Some(entries) = readable_entries(&raw) {
+                    tracing::warn!("Some Audio Vault entries are unreadable ({e})");
+                    storage::backup_damaged(&path)
+                        .ok_or_else(|| KothaError::AudioVault("Could not back up the index".into()))?;
+                    self.save_entries(&entries)?;
+                    return Ok(entries);
+                }
                 // The WAV files are intact, and `recover_orphans` lists them again.
                 tracing::warn!("Audio Vault index is unreadable ({e})");
                 storage::set_aside_corrupt(&path);
@@ -542,6 +550,18 @@ impl AudioVault {
         }
         Ok(recovered)
     }
+}
+
+fn readable_entries(raw: &str) -> Option<Vec<VaultEntry>> {
+    let index: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let mut entries: Vec<VaultEntry> = index
+        .get("entries")?
+        .as_array()?
+        .iter()
+        .filter_map(|e| serde_json::from_value(e.clone()).ok())
+        .collect();
+    entries.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+    Some(entries)
 }
 
 /// Repairs the length fields of a recording whose header was not finalized, then measures it.
@@ -729,6 +749,26 @@ mod tests {
         std::fs::write(dir.path().join("vault.json"), "{\"entries\": [").unwrap();
         assert!(vault.list_entries().unwrap().is_empty());
         assert_eq!(vault.recover_orphans().unwrap(), 1);
+    }
+
+    #[test]
+    fn one_bad_entry_does_not_hide_the_other_transcripts() {
+        let dir = tempdir().unwrap();
+        let vault = AudioVault::new(dir.path().to_path_buf()).unwrap();
+        vault.upsert_entry(entry("good", "good.wav")).unwrap();
+        let index = dir.path().join("vault.json");
+        let raw = std::fs::read_to_string(&index).unwrap();
+        std::fs::write(&index, raw.replacen('[', "[{\"id\":\"half\"},", 1)).unwrap();
+        for _ in 0..2 {
+            let entries = vault.list_entries().unwrap();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].transcript, "hello");
+        }
+        let copies = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter(|f| f.as_ref().unwrap().file_name().to_string_lossy().contains("corrupt"))
+            .count();
+        assert_eq!(copies, 1);
     }
 
     #[test]

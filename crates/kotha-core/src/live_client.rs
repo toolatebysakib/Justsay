@@ -47,6 +47,12 @@ const FINISH_FLUSH_LIMIT: Duration = if cfg!(test) {
 };
 /// Shortest audio worth sending again after a failure.
 const MIN_REPLAY_MS: u64 = 350;
+/// Connections that opened and then died without producing any text. After this many in a row the
+/// recording continues offline and is sent once at the end, instead of streaming the same audio
+/// again and again on the user's quota.
+const MAX_WASTED_CONNECTIONS: u32 = 5;
+/// After the first late segment, how long to wait for the next one that is known to be missing.
+const MORE_SEGMENTS_WAIT: Duration = Duration::from_millis(1500);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -91,6 +97,25 @@ pub enum LiveSessionEvent {
     },
 }
 
+/// Why speech could not be turned into text, for a message the user can act on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FailureReason {
+    KeyRejected,
+    LimitReached,
+    NoConnection,
+}
+
+impl FailureReason {
+    fn from_error(error: &KothaError) -> Self {
+        match (error, classify_error_text(&error.to_string())) {
+            (KothaError::NoApiKeys, _) | (_, KeyFailureKind::InvalidAuth) => Self::KeyRejected,
+            (_, KeyFailureKind::RateLimited) => Self::LimitReached,
+            _ => Self::NoConnection,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LiveSessionOutcome {
@@ -106,6 +131,8 @@ pub struct LiveSessionOutcome {
     pub used_replay_fallback: bool,
     /// Speech was recorded, but some of it could not be transcribed. The audio is saved.
     pub incomplete: bool,
+    /// Set together with `incomplete` when the cause is known.
+    pub failure: Option<FailureReason>,
     pub latency_ms: u64,
 }
 
@@ -466,21 +493,18 @@ struct ActiveConn {
     activity_started: bool,
     sent_cursor: usize,
     opened_at: Instant,
-    /// Opened with a session handle, so Gemini still has everything sent before.
-    resumed: bool,
 }
 
 /// A connection being opened in the background while audio keeps being recorded.
-struct PendingConnect {
-    opening: Pin<Box<dyn Future<Output = Result<ActiveConn>> + Send>>,
-    /// Where to continue sending if the previous session is resumed.
-    resume_cursor: usize,
-}
+///
+/// Always a new session. Resuming the old one would skip audio that was sent after Gemini issued
+/// the session handle, and nothing tells the app how much that was.
+type PendingConnect = Pin<Box<dyn Future<Output = Result<ActiveConn>> + Send>>;
 
 /// Why the current connection has to be replaced.
 struct Dropped {
     reason: String,
-    /// The server announced the disconnect, so the session can be resumed on the same key.
+    /// The server announced the disconnect, so nothing is wrong with the key.
     graceful: bool,
 }
 
@@ -513,6 +537,55 @@ fn has_speech(pcm: &[u8]) -> bool {
             || pcm
                 .chunks(TARGET_CHUNK_BYTES * 5)
                 .any(|window| compute_pcm16_rms_dbfs(window) > -40.0))
+}
+
+/// Stretches of speech in `pcm` as byte ranges, separated by pauses of at least half a second.
+/// Speech has to stand out from the background noise of the same recording.
+fn utterances(pcm: &[u8]) -> Vec<(usize, usize)> {
+    const MIN_PAUSE_CHUNKS: usize = 5;
+    const MIN_SPEECH_CHUNKS: usize = 3;
+    let levels: Vec<f32> = pcm.chunks(TARGET_CHUNK_BYTES).map(compute_pcm16_rms_dbfs).collect();
+    let mut sorted = levels.clone();
+    sorted.sort_by(f32::total_cmp);
+    let noise = sorted.get(sorted.len() / 5).copied().unwrap_or(-96.0);
+    let threshold = (noise + 8.0).clamp(-46.0, -30.0);
+
+    let mut runs: Vec<(usize, usize, usize)> = Vec::new(); // start, end, loud chunks
+    for (i, _) in levels.iter().enumerate().filter(|(_, &level)| level > threshold) {
+        match runs.last_mut() {
+            Some(run) if i - run.1 < MIN_PAUSE_CHUNKS => {
+                run.1 = i + 1;
+                run.2 += 1;
+            }
+            _ => runs.push((i, i + 1, 1)),
+        }
+    }
+    runs.into_iter()
+        .filter(|run| run.2 >= MIN_SPEECH_CHUNKS)
+        .map(|(start, end, _)| {
+            (start * TARGET_CHUNK_BYTES, (end * TARGET_CHUNK_BYTES).min(pcm.len()))
+        })
+        .collect()
+}
+
+/// Where audio without text begins once a finished segment has arrived. Gemini needs a moment
+/// after a pause, so the next sentence may already be on its way: it is not covered yet.
+fn cursor_after_final(pcm: &[u8], previous: usize, sent: usize) -> usize {
+    const RECENT_BYTES: usize = 2 * TARGET_SAMPLE_RATE_HZ as usize * 2;
+    // Gemini answers only after a pause. If the last words are followed by one, they are covered,
+    // even when a shorter pause came before them.
+    const STILL_SPEAKING_BYTES: usize = 3 * TARGET_CHUNK_BYTES;
+    let previous = previous.min(sent);
+    let spoken = utterances(&pcm[previous..sent]);
+    if !spoken.last().is_some_and(|&(_, end)| previous + end + STILL_SPEAKING_BYTES >= sent) {
+        return sent;
+    }
+    spoken
+        .iter()
+        .skip(1)
+        .map(|&(start, _)| (previous + start).saturating_sub(TARGET_CHUNK_BYTES))
+        .find(|&start| start + RECENT_BYTES >= sent)
+        .unwrap_or(sent)
 }
 
 async fn send_json<T: Serialize>(ws: &mut WsStream, payload: &T) -> std::result::Result<(), String> {
@@ -603,52 +676,49 @@ async fn run_live_session_actor(
     let mut used_replay_fallback = false;
     let mut last_good_slot: usize = 1;
     let mut active_conn: Option<ActiveConn> = None;
-    let mut last_resumption_handle: Option<String> = None;
     let mut finishing_reply: Option<oneshot::Sender<Result<LiveSessionOutcome>>> = None;
     let mut finish_requested_at: Option<Instant> = None;
     let mut finish_instant_direct = false;
     let mut finalize_sent_at: Option<Instant> = None;
     let mut activity_end_seen_at: Option<Instant> = None;
+    // Speech segments still without text when the end of the audio was announced.
+    let mut segments_expected: usize = 0;
+    let mut finals_after_end: usize = 0;
     let mut last_final_after_end_at: Option<Instant> = None;
+    let mut turn_complete_after_end_at: Option<Instant> = None;
+    let mut wasted_connections: u32 = 0;
+    let mut connection_failure: Option<FailureReason> = None;
     let mut last_header_flush = Instant::now();
     let mut debug_drop_armed = options.debug_drop_after_bytes;
     let mut stalled_connections: u32 = 0;
     // Set when Gemini confirmed (or we are satisfied) that nothing after the last final is missing.
     let mut finished_cleanly = false;
 
-    let begin_connect = |resume: Option<(usize, String)>,
-                         avoid_slot: Option<usize>,
-                         reconnecting: bool,
-                         delay: Duration,
-                         resume_cursor: usize| {
+    let begin_connect = |avoid_slot: Option<usize>, reconnecting: bool, delay: Duration| -> PendingConnect {
         let key_pool = key_pool.clone();
         let key_pool_path = key_pool_path.clone();
         let setup = options.setup.clone();
         let event_tx = event_tx.clone();
-        PendingConnect {
-            opening: Box::pin(async move {
-                if !delay.is_zero() {
-                    tokio::time::sleep(delay).await;
-                }
-                open_connection_with_failover(
-                    key_pool,
-                    key_pool_path,
-                    setup,
-                    resume,
-                    avoid_slot,
-                    reconnecting,
-                    event_tx,
-                )
-                .await
-            }),
-            resume_cursor,
-        }
+        Box::pin(async move {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            open_connection_with_failover(
+                key_pool,
+                key_pool_path,
+                setup,
+                avoid_slot,
+                reconnecting,
+                event_tx,
+            )
+            .await
+        })
     };
 
     // The connection opens in the background: audio reaches the WAV file from the first moment,
     // and Cancel works at once even when the network is down.
     let mut pending: Option<PendingConnect> =
-        Some(begin_connect(None, None, false, Duration::ZERO, 0));
+        Some(begin_connect(None, false, Duration::ZERO));
 
     let mut tick = tokio::time::interval(Duration::from_millis(50));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -696,20 +766,18 @@ async fn run_live_session_actor(
 
             opened = async {
                 match pending.as_mut() {
-                    Some(p) => p.opening.as_mut().await,
+                    Some(opening) => opening.as_mut().await,
                     None => std::future::pending().await,
                 }
             } => {
-                let resume_cursor = pending.take().map_or(0, |p| p.resume_cursor);
+                pending = None;
                 match opened {
                     Ok(mut conn) => {
-                        if conn.resumed {
-                            conn.sent_cursor = resume_cursor;
-                        } else if is_voice_edit {
+                        if is_voice_edit {
                             assembler = TranscriptAssembler::new(options.setup.mode);
                             finalized_pcm_cursor = 0;
                         } else {
-                            // Fresh session: keep finished text and send the unfinished audio again.
+                            // Keep finished text and send the unfinished audio again.
                             assembler.snapshot_prefix_for_fresh_connection();
                             conn.sent_cursor = finalized_pcm_cursor;
                         }
@@ -721,14 +789,15 @@ async fn run_live_session_actor(
                             message: format!("No connection ({e}). Still recording."),
                         });
                         let hopeless = matches!(e, KothaError::NoApiKeys | KothaError::AllKeysExhausted(_));
+                        if !hopeless || connection_failure.is_none() {
+                            connection_failure = Some(FailureReason::from_error(&e));
+                        }
                         if finish_requested_at.is_none() && !hopeless {
                             stalled_connections += 1;
                             pending = Some(begin_connect(
                                 None,
-                                None,
                                 true,
                                 reconnect_delay(stalled_connections + 1),
-                                0,
                             ));
                         }
                     }
@@ -774,14 +843,6 @@ async fn run_live_session_actor(
                                     }
                                 }
 
-                                if let Some(resump) = &parsed.session_resumption_update {
-                                    if resump.resumable != Some(false) {
-                                        if let Some(h) = &resump.new_handle {
-                                            last_resumption_handle = Some(h.clone());
-                                        }
-                                    }
-                                }
-
                                 if parsed.go_away.is_some() {
                                     dropped = Some(Dropped {
                                         reason: "Server requested graceful handoff (goAway)".into(),
@@ -798,9 +859,14 @@ async fn run_live_session_actor(
                                 }
                                 if update.finalized_this_event {
                                     stalled_connections = 0;
-                                    // Advance cursor safely up to what we've sent so far
+                                    wasted_connections = 0;
+                                    connection_failure = None;
                                     if let Some(conn) = &active_conn {
-                                        finalized_pcm_cursor = conn.sent_cursor;
+                                        finalized_pcm_cursor = if vad_mode == VadMode::Manual {
+                                            conn.sent_cursor
+                                        } else {
+                                            cursor_after_final(&pcm_buffer, finalized_pcm_cursor, conn.sent_cursor)
+                                        };
                                     }
                                     emit_event(&event_tx, LiveSessionEvent::FinalTranscript {
                                         text: update.full_final_text.clone(),
@@ -812,16 +878,23 @@ async fn run_live_session_actor(
                                 }
                                 if finalize_sent_at.is_some() {
                                     if update.finalized_this_event {
+                                        finals_after_end += 1;
                                         last_final_after_end_at = Some(Instant::now());
                                     }
-                                    let ended = if update.turn_complete {
-                                        update.finalized_this_event
-                                            || vad_mode == VadMode::Manual
-                                            || finish_instant_direct
-                                            || !assembler.full_final_text().trim().is_empty()
-                                    } else {
-                                        update.finalized_this_event && finish_instant_direct
-                                    };
+                                    if update.turn_complete {
+                                        turn_complete_after_end_at = Some(Instant::now());
+                                    }
+                                    // Text for an earlier sentence can arrive after the end was
+                                    // announced. That is not the end while a later one is missing.
+                                    let all_arrived = finals_after_end >= segments_expected;
+                                    let ended = all_arrived
+                                        && if update.turn_complete {
+                                            finals_after_end > 0
+                                                || vad_mode == VadMode::Manual
+                                                || !assembler.full_final_text().trim().is_empty()
+                                        } else {
+                                            update.finalized_this_event && finish_instant_direct
+                                        };
                                     if ended {
                                         finished_cleanly = true;
                                         break;
@@ -856,6 +929,12 @@ async fn run_live_session_actor(
                         let flushed = flush_and_finalize(conn, &pcm_buffer, vad_mode).await;
                         if flushed.is_ok() {
                             finalize_sent_at = Some(Instant::now());
+                            finals_after_end = 0;
+                            turn_complete_after_end_at = None;
+                            segments_expected = match vad_mode {
+                                VadMode::Manual => 1,
+                                VadMode::Auto => utterances(&pcm_buffer[finalized_pcm_cursor..]).len(),
+                            };
                         }
                         flushed
                     } else {
@@ -883,28 +962,33 @@ async fn run_live_session_actor(
 
                 // Finalize timeout guards (fast drain + instant_direct + adaptive safety cap)
                 if let Some(sent_at) = finalize_sent_at {
+                    let has_final = !assembler.full_final_text().trim().is_empty();
+                    let has_interim = !assembler.interim_text().trim().is_empty();
+                    let all_arrived = finals_after_end >= segments_expected;
+                    // Instant mode accepts the draft of the last words, but not their absence.
                     if finish_instant_direct
-                        && !assembler.display_text().trim().is_empty()
-                        && sent_at.elapsed() >= Duration::from_millis(120)
+                        && (has_interim || (has_final && all_arrived))
+                        && sent_at.elapsed() >= Duration::from_millis(if all_arrived { 120 } else { 700 })
                     {
                         finished_cleanly = true;
                         break;
                     }
-                    if let Some(final_at) = last_final_after_end_at {
-                        let drain_ms = match vad_mode {
-                            VadMode::Manual => 100,
-                            VadMode::Auto => 180,
+                    let last_answer = last_final_after_end_at.max(turn_complete_after_end_at);
+                    if let (Some(answered_at), false) = (last_answer, has_interim) {
+                        let drain = match vad_mode {
+                            _ if !all_arrived => MORE_SEGMENTS_WAIT,
+                            VadMode::Manual => Duration::from_millis(100),
+                            VadMode::Auto => Duration::from_millis(180),
                         };
-                        if final_at.elapsed() >= Duration::from_millis(drain_ms) {
+                        if answered_at.elapsed() >= drain && (has_final || last_final_after_end_at.is_some()) {
                             finished_cleanly = true;
                             break;
                         }
                     }
-                    let has_final = !assembler.full_final_text().trim().is_empty();
-                    let has_interim = !assembler.interim_text().trim().is_empty();
                     if sent_at.elapsed() >= Duration::from_millis(1200)
                         && has_final
                         && !has_interim
+                        && all_arrived
                         && activity_end_seen_at.is_some()
                     {
                         finished_cleanly = true;
@@ -929,9 +1013,9 @@ async fn run_live_session_actor(
             let Some(conn) = active_conn.take() else {
                 continue;
             };
-            let (from_slot, sent_cursor) = (conn.slot, conn.sent_cursor);
+            let from_slot = conn.slot;
             close_in_background(conn.ws);
-            if last_final_after_end_at.is_some() {
+            if last_final_after_end_at.is_some() && finals_after_end >= segments_expected {
                 // Gemini closed after delivering the last words, which is a normal ending.
                 finished_cleanly = true;
                 break;
@@ -940,26 +1024,29 @@ async fn run_live_session_actor(
             stalled_connections += 1;
             finalize_sent_at = None;
             activity_end_seen_at = None;
+            last_final_after_end_at = None;
+            if !drop.graceful {
+                wasted_connections += 1;
+                connection_failure = Some(match classify_error_text(&drop.reason) {
+                    KeyFailureKind::InvalidAuth => FailureReason::KeyRejected,
+                    KeyFailureKind::RateLimited => FailureReason::LimitReached,
+                    KeyFailureKind::Transient => FailureReason::NoConnection,
+                });
+            }
 
-            let resume = if drop.graceful {
-                last_resumption_handle.take().map(|handle| (from_slot, handle))
-            } else {
-                last_resumption_handle = None;
-                None
-            };
             let avoid_slot = (!drop.graceful).then_some(from_slot);
             emit_event(&event_tx, LiveSessionEvent::Recovering {
                 reason: drop.reason,
                 from_slot,
                 to_slot: from_slot,
             });
-            pending = Some(begin_connect(
-                resume,
-                avoid_slot,
-                true,
-                reconnect_delay(stalled_connections),
-                sent_cursor,
-            ));
+            if wasted_connections < MAX_WASTED_CONNECTIONS {
+                pending = Some(begin_connect(
+                    avoid_slot,
+                    true,
+                    reconnect_delay(stalled_connections),
+                ));
+            }
         }
     }
 
@@ -979,6 +1066,7 @@ async fn run_live_session_actor(
     };
     let mut detected_language = assembler.detected_language().map(|s| s.to_string());
     let mut incomplete = false;
+    let mut failure = None;
 
     // Safety net: whatever speech Gemini did not turn into text is sent again from the local copy.
     // With no text at all that is the whole recording; otherwise it is the part after the last
@@ -1022,9 +1110,17 @@ async fn run_live_session_actor(
                 session_recovered = true;
                 used_replay_fallback = true;
                 incomplete = !replay.complete;
+                failure = incomplete.then_some(FailureReason::NoConnection);
             }
             other => {
                 incomplete = other.is_err();
+                failure = other.err().map(|e| {
+                    // "No key left to try" hides the reason why the keys failed.
+                    match (e, connection_failure) {
+                        (KothaError::AllKeysExhausted(_), Some(known)) => known,
+                        (e, _) => FailureReason::from_error(&e),
+                    }
+                });
                 // A draft of the last words is better than nothing.
                 let interim = assembler.interim_text().trim();
                 if !interim.is_empty() && !finish_instant_direct {
@@ -1038,6 +1134,14 @@ async fn run_live_session_actor(
         }
     } else if final_text.trim().is_empty() && !assembler.interim_text().trim().is_empty() {
         final_text = assembler.interim_text().trim().to_string();
+    } else if final_text.trim().is_empty()
+        && connection_failure.is_some()
+        && duration_ms >= MIN_REPLAY_MS
+        && rms_dbfs > -65.0
+    {
+        // Too quiet to be sure it is speech, but Google never heard it: do not call it silence.
+        incomplete = true;
+        failure = connection_failure;
     }
 
     let outcome = LiveSessionOutcome {
@@ -1052,6 +1156,7 @@ async fn run_live_session_actor(
         session_recovered,
         used_replay_fallback,
         incomplete,
+        failure,
         latency_ms: session_start.elapsed().as_millis() as u64,
     };
 
@@ -1421,7 +1526,9 @@ async fn transcribe_pcm16_single_key(
     }
 
     let speech = has_speech(pcm16le);
-    let mut deadline = Instant::now() + Duration::from_secs(10);
+    // Google answers a few seconds of audio quickly or not at all.
+    let first_answer = if pcm_ms(pcm16le.len()) < 5_000 { 6 } else { 10 };
+    let mut deadline = Instant::now() + Duration::from_secs(first_answer);
     let hard_deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let rem = deadline
@@ -1453,15 +1560,12 @@ async fn transcribe_pcm16_single_key(
 }
 
 /// Opens a WebSocket and sends the setup message, trying other keys when one fails.
-///
-/// `resume` is tried first and only on its own key, because session handles do not work across
-/// keys. `avoid_slot` is the key whose connection just died: others are preferred, but it is used
+/// `avoid_slot` is the key whose connection just died: others are preferred, but it is used
 /// again when it is the only one left.
 async fn open_connection_with_failover(
     key_pool: Arc<Mutex<ApiKeyPool>>,
     key_pool_path: Option<PathBuf>,
     setup: SessionSetupOptions,
-    mut resume: Option<(usize, String)>,
     mut avoid_slot: Option<usize>,
     reconnecting: bool,
     event_tx: Option<mpsc::UnboundedSender<LiveSessionEvent>>,
@@ -1472,27 +1576,21 @@ async fn open_connection_with_failover(
     let mut attempt = 0;
 
     loop {
-        let (slot, key, handle) = {
+        let (slot, key) = {
             let mut pool = key_pool
                 .lock()
                 .map_err(|_| KothaError::Config("Key pool lock poisoned".into()))?;
-            let resumed = resume
-                .take()
-                .and_then(|(slot, handle)| Some((slot, pool.usable_key(slot)?, Some(handle))));
-            match resumed {
-                Some(target) => target,
-                None => match pool.select_next(&tried, Utc::now()) {
-                    Ok((slot, key)) => {
-                        tried.insert(slot);
-                        (slot, key, None)
+            match pool.select_next(&tried, Utc::now()) {
+                Ok(target) => {
+                    tried.insert(target.0);
+                    target
+                }
+                Err(e) => match avoid_slot.take() {
+                    Some(slot) => {
+                        tried.remove(&slot);
+                        continue;
                     }
-                    Err(e) => match avoid_slot.take() {
-                        Some(slot) => {
-                            tried.remove(&slot);
-                            continue;
-                        }
-                        None => return Err(last_err.unwrap_or(e)),
-                    },
+                    None => return Err(last_err.unwrap_or(e)),
                 },
             }
         };
@@ -1508,12 +1606,9 @@ async fn open_connection_with_failover(
         );
 
         let opened_at = Instant::now();
-        let resumed = handle.is_some();
         let failure = match tokio::time::timeout(CONNECT_TIMEOUT, connect_async(live_ws_url(&key))).await {
             Ok(Ok((mut ws, _))) => {
-                let mut opts = setup.clone();
-                opts.resumption_handle = handle;
-                match send_json(&mut ws, &build_setup_message(&opts)).await {
+                match send_json(&mut ws, &build_setup_message(&setup)).await {
                     Ok(()) => {
                         return Ok(ActiveConn {
                             ws,
@@ -1522,7 +1617,6 @@ async fn open_connection_with_failover(
                             activity_started: false,
                             sent_cursor: 0,
                             opened_at,
-                            resumed,
                         });
                     }
                     Err(e) => e,
@@ -1838,6 +1932,10 @@ mod tests {
         Reject(&'static str),
         /// Announces a disconnect after this many audio bytes, offering a session handle.
         GoAway(usize),
+        /// Sends the first text only after the end of the audio, the second 600 ms later.
+        LateSegments(&'static str, &'static str),
+        /// Completes the setup, then cuts the connection after this many audio bytes.
+        CutAfter(usize),
     }
 
     #[derive(Default)]
@@ -1914,6 +2012,12 @@ mod tests {
                         return;
                     }
                 }
+                Script::LateSegments(first, second) if input.get("audioStreamEnd").is_some() => {
+                    ws.send(say(first)).await.unwrap();
+                    tokio::time::sleep(Duration::from_millis(600)).await;
+                    ws.send(say(second)).await.unwrap();
+                }
+                Script::CutAfter(at) if received >= *at => return,
                 Script::GoAway(at) if received >= *at && !final_sent => {
                     final_sent = true;
                     let update = r#"{"sessionResumptionUpdate":{"newHandle":"h1","resumable":true}}"#;
@@ -1936,6 +2040,13 @@ mod tests {
     fn start(pool: &Arc<Mutex<ApiKeyPool>>, dir: &Path) -> LiveSession {
         let vault = Arc::new(AudioVault::new(dir.to_path_buf()).unwrap());
         LiveSession::start(pool.clone(), None, vault, LiveSessionOptions::default(), None).unwrap()
+    }
+
+    fn start_auto(pool: &Arc<Mutex<ApiKeyPool>>, dir: &Path) -> LiveSession {
+        let vault = Arc::new(AudioVault::new(dir.to_path_buf()).unwrap());
+        let mut options = LiveSessionOptions::default();
+        options.setup.vad_mode = VadMode::Auto;
+        LiveSession::start(pool.clone(), None, vault, options, None).unwrap()
     }
 
     /// Loud square wave, so the silence check treats it as speech.
@@ -2036,7 +2147,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn planned_handoff_resumes_on_the_same_key_without_skipping_audio() {
+    async fn planned_handoff_sends_everything_without_text_again() {
         let dir = tempfile::tempdir().unwrap();
         let (port, seen) = serve(vec![Script::GoAway(16_000), Script::Answer("all of it")]).await;
         let session = start(&pool_with(&[port, port]), dir.path());
@@ -2044,8 +2155,66 @@ mod tests {
         let out = session.finish().await.unwrap();
         assert_eq!(out.transcript, "all of it");
         assert_eq!(out.api_key_slot, 1);
-        assert!(seen.setups.lock().unwrap()[1].contains("h1"));
-        assert_eq!(seen.audio.lock().unwrap().iter().sum::<usize>(), 1500 * 32);
+        // A resumed session would miss what was sent after the handle was issued.
+        assert!(!seen.setups.lock().unwrap()[1].contains("h1"));
+        assert!(seen.audio.lock().unwrap()[1] >= 1500 * 32);
+    }
+
+    #[tokio::test]
+    async fn a_late_answer_for_the_first_sentence_does_not_cut_off_the_second() {
+        for instant in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (port, _) = serve(vec![Script::LateSegments("One.", "One. Two.")]).await;
+            let session = start_auto(&pool_with(&[port]), dir.path());
+            speak(&session, 1000).await;
+            session.push_pcm16le(&vec![0u8; 800 * 32]);
+            speak(&session, 1000).await;
+            let out = if instant { session.finish_instant().await } else { session.finish().await }.unwrap();
+            assert_eq!(out.transcript, "One. Two.", "instant: {instant}");
+        }
+    }
+
+    #[test]
+    fn a_sentence_already_under_way_is_not_counted_as_transcribed() {
+        let mut pcm = speech(3000);
+        pcm.extend(vec![0u8; 800 * 32]);
+        let second = pcm.len();
+        pcm.extend(speech(700));
+        assert_eq!(utterances(&pcm).len(), 2);
+        assert_eq!(cursor_after_final(&pcm, 0, pcm.len()), second - TARGET_CHUNK_BYTES);
+        // Nothing new was said: everything sent is covered.
+        assert_eq!(cursor_after_final(&pcm, 0, second), second);
+        assert!(utterances(&vec![0u8; 64_000]).is_empty());
+        // One answer for "hello, (short pause) world" covers both, or "world" would appear twice.
+        pcm.extend(vec![0u8; 700 * 32]);
+        assert_eq!(cursor_after_final(&pcm, 0, pcm.len()), pcm.len());
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_keeps_dying_does_not_burn_quota() {
+        let dir = tempfile::tempdir().unwrap();
+        let (port, seen) = serve(vec![Script::CutAfter(3200)]).await;
+        let pool = pool_with(&[port]);
+        let vault = Arc::new(AudioVault::new(dir.path().to_path_buf()).unwrap());
+        let session =
+            LiveSession::start(pool, None, vault, LiveSessionOptions::default(), None).unwrap();
+        speak(&session, 1000).await;
+        // Pauses between attempts add up to 7.5 s.
+        tokio::time::sleep(Duration::from_secs(12)).await;
+        assert_eq!(seen.connections.load(Ordering::SeqCst), MAX_WASTED_CONNECTIONS as usize);
+        session.cancel().await;
+    }
+
+    #[tokio::test]
+    async fn a_rejected_only_key_is_reported_as_such() {
+        let dir = tempfile::tempdir().unwrap();
+        let (bad, _) = serve(vec![Script::Reject("API key not valid.")]).await;
+        let session = start(&pool_with(&[bad]), dir.path());
+        speak(&session, 800).await;
+        let out = session.finish().await.unwrap();
+        assert!(out.incomplete);
+        assert_eq!(out.failure, Some(FailureReason::KeyRejected));
+        assert!(out.wav_path.exists());
     }
 
     #[test]
