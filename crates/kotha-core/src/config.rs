@@ -53,6 +53,16 @@ pub enum HudStyle {
     CrystalEq,
 }
 
+/// How the pill moves. `Auto` follows the animation setting of the operating system.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PillMotion {
+    #[default]
+    Auto,
+    Always,
+    Calm,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum PillSize {
@@ -159,6 +169,13 @@ pub struct AppConfig {
     pub translate_shortcut: String,
     /// Target language for Translate hotkey (e.g. "English", "Bangla", "Hindi", "Arabic")
     pub translate_target_language: String,
+    /// Model for translations. Empty = the recommended order in `translate::TRANSLATE_MODELS`.
+    pub translate_model: String,
+    /// Transcribe the complete recording again with the more accurate file model before pasting.
+    pub final_pass_enabled: bool,
+    /// Bend the desktop behind the pill like real glass. Hides the pill from screen recordings.
+    pub live_glass: bool,
+    pub pill_motion: PillMotion,
     /// Whether the user has dismissed the first-time AI Studio API key guide
     pub has_seen_onboarding: bool,
 }
@@ -166,11 +183,11 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            schema_version: 6,
+            schema_version: 7,
             push_to_talk_shortcut: "Right Alt".to_string(),
             toggle_shortcut: "Right Ctrl+Right Alt".to_string(),
             microphone_device: None,
-            transcription_mode: TranscriptionMode::Smart,
+            transcription_mode: TranscriptionMode::Verbatim,
             vad_mode: VadMode::Auto,
             language_codes: vec![],
             custom_vocabulary: vec![
@@ -205,6 +222,10 @@ impl Default for AppConfig {
             vault_dir: None,
             translate_shortcut: "Left Alt".to_string(),
             translate_target_language: "English".to_string(),
+            translate_model: String::new(),
+            final_pass_enabled: true,
+            live_glass: true,
+            pill_motion: PillMotion::Auto,
             has_seen_onboarding: false,
         }
     }
@@ -307,6 +328,12 @@ impl AppConfig {
         }
         if cfg.schema_version < 5 {
             cfg.migrate_v4_to_v5();
+        }
+        if cfg.schema_version < 7 {
+            // SMART was the default, although it rewrites grammar and takes sentences like "remove
+            // that" as commands. Anyone who prefers it can choose it again in Settings.
+            cfg.transcription_mode = TranscriptionMode::Verbatim;
+            cfg.schema_version = 7;
         }
         cfg.sanitize();
         Ok(cfg)
@@ -576,7 +603,7 @@ mod tests {
         std::fs::write(&path, legacy_json).unwrap();
 
         let cfg = AppConfig::load_or_default(&path).unwrap();
-        assert_eq!(cfg.schema_version, 5);
+        assert_eq!(cfg.schema_version, 7);
         assert_eq!(cfg.vad_mode, VadMode::Auto);
         assert!(cfg.sound_effects_enabled);
         assert_eq!(cfg.live_typing_mode, LiveTypingMode::Off);

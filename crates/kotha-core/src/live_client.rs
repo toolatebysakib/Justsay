@@ -14,6 +14,7 @@ use tokio_tungstenite::{
 };
 use uuid::Uuid;
 
+use crate::final_pass::{self, covers, transcribe_recording, FinalTranscript};
 use crate::audio_vault::{compute_pcm16_rms_dbfs, read_wav_pcm16, AudioVault, VaultEntry, WavStreamWriter};
 use crate::error::{KothaError, Result};
 use crate::key_pool::{ApiKeyPool, KeyFailureKind};
@@ -133,6 +134,8 @@ pub struct LiveSessionOutcome {
     pub incomplete: bool,
     /// Set together with `incomplete` when the cause is known.
     pub failure: Option<FailureReason>,
+    /// The text comes from the final pass over the complete recording.
+    pub final_pass: bool,
     pub latency_ms: u64,
 }
 
@@ -141,6 +144,9 @@ pub struct LiveSessionOptions {
     pub setup: SessionSetupOptions,
     /// Optional debug injection: simulate an unexpected socket drop after sending N audio bytes once.
     pub debug_drop_after_bytes: Option<usize>,
+    /// Transcribe the complete recording once more at the end with the more accurate file model.
+    /// The live text is used when that fails.
+    pub final_pass: bool,
 }
 
 impl Default for LiveSessionOptions {
@@ -148,6 +154,7 @@ impl Default for LiveSessionOptions {
         Self {
             setup: SessionSetupOptions::default(),
             debug_drop_after_bytes: None,
+            final_pass: false,
         }
     }
 }
@@ -539,6 +546,20 @@ fn has_speech(pcm: &[u8]) -> bool {
                 .any(|window| compute_pcm16_rms_dbfs(window) > -40.0))
 }
 
+/// Like `has_speech`, but also true for a quiet microphone, as long as something clearly stands out
+/// from the background noise.
+fn may_contain_speech(pcm: &[u8]) -> bool {
+    if has_speech(pcm) {
+        return true;
+    }
+    let mut levels: Vec<f32> = pcm.chunks(TARGET_CHUNK_BYTES).map(compute_pcm16_rms_dbfs).collect();
+    levels.sort_by(f32::total_cmp);
+    let noise = levels.get(levels.len() / 5).copied().unwrap_or(-96.0);
+    // The third loudest 100 ms, so that a click alone does not count.
+    let loud = levels.iter().rev().nth(2).copied().unwrap_or(-96.0);
+    pcm_ms(pcm.len()) >= MIN_REPLAY_MS && loud > -58.0 && loud > noise + 10.0
+}
+
 /// Stretches of speech in `pcm` as byte ranges, separated by pauses of at least half a second.
 /// Speech has to stand out from the background noise of the same recording.
 fn utterances(pcm: &[u8]) -> Vec<(usize, usize)> {
@@ -648,6 +669,38 @@ fn close_in_background(mut ws: WsStream) {
     });
 }
 
+/// The final pass, running while the live connection finishes.
+struct FinalPassTask {
+    handle: tokio::task::JoinHandle<Option<FinalTranscript>>,
+    deadline: tokio::time::Instant,
+}
+
+impl FinalPassTask {
+    fn start(
+        key_pool: Arc<Mutex<ApiKeyPool>>,
+        key_pool_path: Option<PathBuf>,
+        pcm: Vec<u8>,
+        setup: SessionSetupOptions,
+    ) -> Self {
+        let deadline = tokio::time::Instant::now() + final_pass::time_limit(pcm.len());
+        let handle = tokio::spawn(async move {
+            transcribe_recording(&key_pool, key_pool_path.as_deref(), &pcm, &setup).await.ok()
+        });
+        Self { handle, deadline }
+    }
+
+    /// `None` when the final pass failed or took too long. May be polled again after being dropped.
+    async fn result(&mut self) -> Option<FinalTranscript> {
+        tokio::time::timeout_at(self.deadline, &mut self.handle).await.ok()?.ok()?
+    }
+}
+
+impl Drop for FinalPassTask {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_live_session_actor(
     recording_id: String,
@@ -693,6 +746,8 @@ async fn run_live_session_actor(
     let mut stalled_connections: u32 = 0;
     // Set when Gemini confirmed (or we are satisfied) that nothing after the last final is missing.
     let mut finished_cleanly = false;
+    let mut final_task: Option<FinalPassTask> = None;
+    let mut final_transcript: Option<FinalTranscript> = None;
 
     let begin_connect = |avoid_slot: Option<usize>, reconnecting: bool, delay: Duration| -> PendingConnect {
         let key_pool = key_pool.clone();
@@ -743,6 +798,14 @@ async fn run_live_session_actor(
                         finish_instant_direct = instant_direct;
                         if pcm_buffer.is_empty() {
                             break;
+                        }
+                        if options.final_pass && !instant_direct && !is_voice_edit && may_contain_speech(&pcm_buffer) {
+                            final_task = Some(FinalPassTask::start(
+                                key_pool.clone(),
+                                key_pool_path.clone(),
+                                pcm_buffer.clone(),
+                                options.setup.clone(),
+                            ));
                         }
                         // Flush on the next loop turn instead of up to 50 ms later.
                         tick.reset_immediately();
@@ -914,6 +977,20 @@ async fn run_live_session_actor(
                 }
             }
 
+            done = async {
+                match final_task.as_mut() {
+                    Some(task) => task.result().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                final_task = None;
+                // No need to wait for the live model any longer when this text is complete.
+                if let Some(found) = done.filter(|f| covers(&f.text, &assembler.display_text())) {
+                    final_transcript = Some(found);
+                    break;
+                }
+            }
+
             _ = tick.tick() => {
                 if let Some(conn) = active_conn.as_mut() {
                     let sent = if !conn.setup_complete {
@@ -1068,6 +1145,18 @@ async fn run_live_session_actor(
     let mut incomplete = false;
     let mut failure = None;
 
+    if let Some(mut task) = final_task.take() {
+        final_transcript = task.result().await.filter(|f| covers(&f.text, &assembler.display_text()));
+    }
+    let final_pass = final_transcript.is_some();
+    if let Some(found) = final_transcript {
+        final_text = found.text;
+        detected_language = found.detected_language.or(detected_language);
+        last_good_slot = found.slot;
+        finished_cleanly = true;
+        connection_failure = None;
+    }
+
     // Safety net: whatever speech Gemini did not turn into text is sent again from the local copy.
     // With no text at all that is the whole recording; otherwise it is the part after the last
     // finished segment, which used to be dropped silently when a connection died near the end.
@@ -1157,6 +1246,7 @@ async fn run_live_session_actor(
         used_replay_fallback,
         incomplete,
         failure,
+        final_pass,
         latency_ms: session_start.elapsed().as_millis() as u64,
     };
 
@@ -1205,7 +1295,12 @@ const MIN_REPLAY_SEGMENT_BYTES: usize = 30 * (TARGET_SAMPLE_RATE_HZ as usize) * 
 /// Splits a 16kHz mono PCM16LE buffer into <=45s segments snapped to the quietest 100ms window
 /// in the tail of each segment so words are never clipped mid-syllable.
 pub fn split_pcm16_into_segments(pcm16le: &[u8]) -> Vec<&[u8]> {
-    if pcm16le.len() <= MAX_REPLAY_SEGMENT_BYTES {
+    split_at_pauses(pcm16le, MIN_REPLAY_SEGMENT_BYTES, MAX_REPLAY_SEGMENT_BYTES)
+}
+
+/// Cuts audio into parts of `min` to `max` bytes at the quietest moment in between.
+pub(crate) fn split_at_pauses(pcm16le: &[u8], min: usize, max: usize) -> Vec<&[u8]> {
+    if pcm16le.len() <= max {
         return vec![pcm16le];
     }
 
@@ -1215,13 +1310,13 @@ pub fn split_pcm16_into_segments(pcm16le: &[u8]) -> Vec<&[u8]> {
 
     while start < pcm16le.len() {
         let remaining = pcm16le.len() - start;
-        if remaining <= MAX_REPLAY_SEGMENT_BYTES {
+        if remaining <= max {
             segments.push(&pcm16le[start..]);
             break;
         }
 
-        let search_lo = align(start + MIN_REPLAY_SEGMENT_BYTES);
-        let search_hi = align(start + MAX_REPLAY_SEGMENT_BYTES);
+        let search_lo = align(start + min);
+        let search_hi = align(start + max);
         let mut best_split = search_hi;
         let mut best_rms = f32::MAX;
 
@@ -1647,7 +1742,7 @@ pub fn update_vault_entry_transcript(
     vault.upsert_entry(entry.clone())
 }
 
-fn record_pool_success(
+pub(crate) fn record_pool_success(
     key_pool: &Arc<Mutex<ApiKeyPool>>,
     key_pool_path: Option<&Path>,
     slot: usize,
@@ -1661,7 +1756,7 @@ fn record_pool_success(
     }
 }
 
-fn record_pool_failure(
+pub(crate) fn record_pool_failure(
     key_pool: &Arc<Mutex<ApiKeyPool>>,
     key_pool_path: Option<&Path>,
     slot: usize,
@@ -1767,131 +1862,6 @@ fn summarize_api_error(body: &str) -> String {
         }
     }
     body.chars().take(180).collect()
-}
-
-/// Free-tier fast translation fallback models ordered by quality & latency.
-const TRANSLATE_FALLBACK_MODELS: &[&str] = &[
-    "gemini-2.5-flash",
-    "gemini-2.0-flash",
-    "gemini-2.0-flash-lite",
-];
-
-/// Translates transcribed multilingual speech (Bangla, Hindi, Urdu, English, mixed)
-/// into the user's chosen target language using free-tier Gemini Flash REST with
-/// automatic model fallback and 5-key failover.
-pub async fn translate_text_with_failover(
-    key_pool: &Arc<Mutex<ApiKeyPool>>,
-    key_pool_path: Option<&Path>,
-    text: &str,
-    target_language: &str,
-) -> Result<String> {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return Ok(String::new());
-    }
-    let target = target_language.trim();
-    let target = if target.is_empty() { "English" } else { target };
-
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(12))
-        .build()
-        .map_err(|e| KothaError::Protocol(format!("HTTP client error: {e}")))?;
-
-    let prompt = format!(
-        "Translate the following spoken text into {target}. \
-It may mix Bangla, English, Hindi, Urdu, or other languages. \
-Preserve meaning and natural tone. Output ONLY the final translated text with no quotes, explanations, or markdown.\n\n{trimmed}"
-    );
-
-    let payload = serde_json::json!({
-        "contents": [{
-            "parts": [{ "text": prompt }]
-        }],
-        "generationConfig": {
-            "temperature": 0.1,
-        }
-    });
-
-    let mut tried = HashSet::new();
-    let mut last_err: Option<KothaError> = None;
-
-    for _ in 0..5 {
-        let (slot, api_key) = {
-            let mut pool = key_pool
-                .lock()
-                .map_err(|_| KothaError::Config("Key pool lock poisoned".into()))?;
-            match pool.select_next(&tried, Utc::now()) {
-                Ok(pair) => pair,
-                Err(e) => {
-                    if last_err.is_none() {
-                        last_err = Some(e);
-                    }
-                    break;
-                }
-            }
-        };
-        tried.insert(slot);
-
-        let mut auth_failed = false;
-        for model in TRANSLATE_FALLBACK_MODELS {
-            let url = format!(
-                "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={}",
-                urlencoding::encode(api_key.trim())
-            );
-            let t0 = Instant::now();
-            match client.post(&url).json(&payload).send().await {
-                Ok(resp) => {
-                    let status = resp.status();
-                    let body = resp.text().await.unwrap_or_default();
-                    if status.is_success() {
-                        if let Ok(json) = serde_json::from_str::<serde_json::Value>(&body) {
-                            let translated = json
-                                .pointer("/candidates/0/content/parts")
-                                .and_then(|p| p.as_array())
-                                .map(|parts| {
-                                    parts
-                                        .iter()
-                                        .filter(|p| !p.get("thought").and_then(|t| t.as_bool()).unwrap_or(false))
-                                        .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
-                                        .collect::<Vec<_>>()
-                                        .join("")
-                                })
-                                .unwrap_or_default()
-                                .trim()
-                                .to_string();
-                            if !translated.is_empty() {
-                                record_pool_success(key_pool, key_pool_path, slot, t0.elapsed().as_millis() as u64);
-                                return Ok(translated);
-                            }
-                        }
-                    } else {
-                        let kind = classify_http_status(status.as_u16(), &body);
-                        let msg = summarize_api_error(&body);
-                        if kind == KeyFailureKind::InvalidAuth {
-                            record_pool_failure(key_pool, key_pool_path, slot, kind, msg.clone());
-                            last_err = Some(KothaError::Protocol(msg));
-                            auth_failed = true;
-                            break;
-                        }
-                        if kind == KeyFailureKind::RateLimited {
-                            last_err = Some(KothaError::Protocol(msg));
-                            continue;
-                        }
-                        last_err = Some(KothaError::Protocol(format!("HTTP {}: {msg}", status.as_u16())));
-                    }
-                }
-                Err(e) => {
-                    last_err = Some(KothaError::Protocol(e.without_url().to_string()));
-                }
-            }
-        }
-
-        if auth_failed {
-            continue;
-        }
-    }
-
-    Err(last_err.unwrap_or_else(|| KothaError::Protocol("Translation failed across all fallback models.".into())))
 }
 
 #[cfg(test)]
@@ -2215,6 +2185,66 @@ mod tests {
         assert!(out.incomplete);
         assert_eq!(out.failure, Some(FailureReason::KeyRejected));
         assert!(out.wav_path.exists());
+    }
+
+    #[test]
+    fn a_quiet_microphone_is_heard_but_steady_noise_is_not() {
+        let quiet = |level: i16, ms: usize| -> Vec<u8> {
+            (0..ms * 16).flat_map(|i| (if (i / 40) % 2 == 0 { level } else { -level }).to_le_bytes()).collect()
+        };
+        let mut pcm = quiet(8, 1000);
+        assert!(!may_contain_speech(&quiet(100, 2000)));
+        pcm.extend(quiet(100, 900)); // about -50 dBFS
+        assert!(!has_speech(&pcm) && may_contain_speech(&pcm));
+    }
+
+    fn pool_with_http(ws: u16, http: u16) -> Arc<Mutex<ApiKeyPool>> {
+        let mut pool = ApiKeyPool::new();
+        pool.set_slot_key(1, format!("mock-{ws}-{http}-live"), None, Some(true)).unwrap();
+        Arc::new(Mutex::new(pool))
+    }
+
+    async fn dictate(ws: Script, status: u16, text: &'static str, delay: u64, ms: usize) -> LiveSessionOutcome {
+        let dir = tempfile::tempdir().unwrap();
+        let (ws, _) = serve(vec![ws]).await;
+        let (http, _) = crate::gemini_rest::fake::serve(move |_| {
+            let steps = serde_json::json!([{"type": "model_output", "content": [{"type": "text", "text": text}]}]);
+            (status, serde_json::json!({"status": "completed", "steps": steps}), delay)
+        })
+        .await;
+        let vault = Arc::new(AudioVault::new(dir.path().to_path_buf()).unwrap());
+        let options = LiveSessionOptions { final_pass: true, ..Default::default() };
+        let session = LiveSession::start(pool_with_http(ws, http), None, vault, options, None).unwrap();
+        speak(&session, ms).await;
+        session.finish().await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_final_pass_replaces_the_live_text() {
+        for delay in [0, 900] {
+            let out = dictate(Script::Answer("a rough draft of it"), 200, "the exact words of it", delay, 800).await;
+            assert_eq!(out.transcript, "the exact words of it");
+            assert!(out.final_pass && !out.incomplete);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_live_text_stays_when_the_final_pass_fails_or_misses_words() {
+        let live = "a long enough sentence from the live model";
+        for (status, text) in [(500, "x"), (429, "x"), (200, ""), (200, "a long")] {
+            let out = dictate(Script::Answer(live), status, text, 0, 800).await;
+            assert_eq!(out.transcript, live, "{status} {text:?}");
+            assert!(!out.final_pass && !out.incomplete);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_final_pass_saves_a_dictation_without_a_live_connection() {
+        let t0 = Instant::now();
+        let out = dictate(Script::Silent, 200, "still here", 0, 800).await;
+        assert_eq!(out.transcript, "still here");
+        assert!(!out.incomplete && out.failure.is_none());
+        assert!(t0.elapsed() < Duration::from_secs(3));
     }
 
     #[test]

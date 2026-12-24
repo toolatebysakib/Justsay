@@ -292,10 +292,10 @@ export function StudioApp() {
               void handleUpdateConfig({ ...config, transcriptionMode: nextMode })
             }
             title={`${isOnline ? 'Key added' : 'No API key yet'}. Click to switch formatting.`}
-            aria-label={`Formatting: ${config.transcriptionMode === 'SMART' ? 'Smart' : 'Verbatim'}. Click to switch.`}
+            aria-label={`Formatting: ${config.transcriptionMode === 'SMART' ? 'Tidy up' : 'As spoken'}. Click to switch.`}
           >
             <span className="status-mode-label">
-              {config.transcriptionMode === 'SMART' ? 'Smart' : 'Verbatim'}
+              {config.transcriptionMode === 'SMART' ? 'Tidy up' : 'As spoken'}
             </span>
           </button>
         </div>

@@ -8,6 +8,7 @@ import {
 } from 'react';
 import {
   Check,
+  Columns2,
   Copy,
   FolderOpen,
   Pause,
@@ -20,6 +21,7 @@ import {
 import { ConfirmButton } from '../../components/ConfirmButton';
 import { formatRelativeTime, formatTimerMmSs } from '../../lib/format';
 import {
+  compareVaultEntry,
   copyToClipboard,
   deleteVaultEntry,
   getAppIconsMap,
@@ -28,7 +30,7 @@ import {
   revealVaultEntryInExplorer,
 } from '../../lib/tauri';
 import { buildVaultExport, downloadTextFile, type VaultExportFormat } from '../../lib/vaultExport';
-import type { VaultEntry } from '../../lib/types';
+import type { ComparedText, VaultComparison, VaultEntry } from '../../lib/types';
 
 interface VaultTabProps {
   vault: VaultEntry[];
@@ -200,6 +202,44 @@ function highlightMatch(text: string, query: string) {
   );
 }
 
+function ComparedColumn({ item }: { item: ComparedText }) {
+  return (
+    <div className="compare-column">
+      <h4>
+        {item.name} <span>{(item.elapsedMs / 1000).toFixed(1)} s</span>
+      </h4>
+      <p className={item.error ? 'compare-error' : ''}>{item.error ?? (item.text || 'No text')}</p>
+    </div>
+  );
+}
+
+function Comparison({ result }: { result: VaultComparison | null }) {
+  if (!result) {
+    return (
+      <p className="setting-hint" role="status">
+        Running this recording through the old and the new method…
+      </p>
+    );
+  }
+  return (
+    <div className="compare" role="region" aria-label="Comparison with version 2.4.0">
+      <div className="compare-row">
+        {result.transcripts.map((item) => (
+          <ComparedColumn key={item.name} item={item} />
+        ))}
+      </div>
+      {result.translations.length > 0 && (
+        <div className="compare-row">
+          {result.translations.map((item) => (
+            <ComparedColumn key={item.name} item={item} />
+          ))}
+        </div>
+      )}
+      <p className="setting-hint">The saved transcript was not changed.</p>
+    </div>
+  );
+}
+
 export function VaultTab({ vault, onVaultChange, onToast }: VaultTabProps) {
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<VaultFilter>('all');
@@ -208,6 +248,9 @@ export function VaultTab({ vault, onVaultChange, onToast }: VaultTabProps) {
   const [playingId, setPlayingId] = useState<string | null>(null);
   const [loadingAudioId, setLoadingAudioId] = useState<string | null>(null);
   const [retranscribingId, setRetranscribingId] = useState<string | null>(null);
+  const [comparison, setComparison] = useState<{ id: string; result: VaultComparison | null } | null>(
+    null
+  );
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [appIconsMap, setAppIconsMap] = useState<Record<string, string>>({});
@@ -385,6 +428,21 @@ export function VaultTab({ vault, onVaultChange, onToast }: VaultTabProps) {
     }
   };
 
+  const handleCompare = async (entry: VaultEntry) => {
+    if (comparison?.id === entry.id) {
+      if (comparison.result) setComparison(null);
+      return;
+    }
+    setComparison({ id: entry.id, result: null });
+    try {
+      const result = await compareVaultEntry(entry.id, true);
+      setComparison((cur) => (cur?.id === entry.id ? { id: entry.id, result } : cur));
+    } catch (err) {
+      setComparison((cur) => (cur?.id === entry.id ? null : cur));
+      onToast(`Comparison failed: ${err instanceof Error ? err.message : String(err)}`, 'error');
+    }
+  };
+
   const handleDelete = async (entry: VaultEntry) => {
     setDeletingId(entry.id);
     try {
@@ -519,7 +577,7 @@ export function VaultTab({ vault, onVaultChange, onToast }: VaultTabProps) {
                   <div className="vault-badges">
                     <TargetAppIcon entry={entry} iconMap={appIconsMap} />
                     <span className="vault-mode-chip">
-                      {entry.mode === 'SMART' ? 'Smart' : 'Verbatim'}
+                      {entry.mode === 'SMART' ? 'Tidied up' : 'As spoken'}
                     </span>
                     {problem && <span className="badge badge-amber">{problem}</span>}
                   </div>
@@ -641,6 +699,18 @@ export function VaultTab({ vault, onVaultChange, onToast }: VaultTabProps) {
                       />
                     </button>
 
+                    <button
+                      type="button"
+                      className="btn btn-icon"
+                      onClick={() => void handleCompare(entry)}
+                      disabled={comparison !== null && comparison.result === null}
+                      aria-expanded={comparison?.id === entry.id}
+                      title="Compare with version 2.4.0. Uses up to 4 requests of your keys."
+                      aria-label="Compare with version 2.4.0"
+                    >
+                      <Columns2 size={14} strokeWidth={1.85} />
+                    </button>
+
                     <ConfirmButton
                       label="recording"
                       confirmText="Delete"
@@ -652,6 +722,7 @@ export function VaultTab({ vault, onVaultChange, onToast }: VaultTabProps) {
                     </ConfirmButton>
                   </div>
                 </div>
+                {comparison?.id === entry.id && <Comparison result={comparison.result} />}
               </article>
             );
           })}

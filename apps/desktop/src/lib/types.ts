@@ -110,6 +110,11 @@ export interface AppConfig {
   vaultDir?: string | null;
   translateShortcut?: string;
   translateTargetLanguage?: string;
+  /** Empty = the app chooses. */
+  translateModel?: string;
+  finalPassEnabled?: boolean;
+  liveGlass?: boolean;
+  pillMotion?: 'auto' | 'always' | 'calm';
   hasSeenOnboarding?: boolean;
 }
 
@@ -168,6 +173,18 @@ export interface VaultEntry {
   apiKeySlot: number | null;
   sessionRecovered: boolean;
   wordCount: number;
+}
+
+export interface ComparedText {
+  name: string;
+  text: string | null;
+  error: string | null;
+  elapsedMs: number;
+}
+
+export interface VaultComparison {
+  transcripts: ComparedText[];
+  translations: ComparedText[];
 }
 
 export interface HudState {

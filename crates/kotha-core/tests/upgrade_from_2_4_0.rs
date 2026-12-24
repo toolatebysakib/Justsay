@@ -1,6 +1,6 @@
 //! Opens files written by the released 2.4.0 code (see `fixtures/v2.4.0`) with this version.
 
-use kotha_core::{ApiKeyPool, AppConfig, AudioVault, KeyHealth};
+use kotha_core::{ApiKeyPool, AppConfig, AudioVault, KeyHealth, TranscriptionMode};
 use std::path::{Path, PathBuf};
 
 const KEY: &str = "AIzaFixtureNotARealKey0000000000000001";
@@ -40,6 +40,8 @@ fn settings_survive() {
         assert_eq!(cfg.apply_snippets("my site"), "https://sakibulhasan.bd");
         assert_eq!(cfg.audio_vault_retention_days, 0);
         assert!(cfg.has_seen_onboarding);
+        assert_eq!(cfg.transcription_mode, TranscriptionMode::Verbatim);
+        assert!(cfg.final_pass_enabled);
         cfg.save_to_file(&path).unwrap();
     }
 }

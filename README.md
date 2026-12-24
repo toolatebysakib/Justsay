@@ -7,14 +7,16 @@ Real-time multilingual voice dictation for **Windows** — inspired by Wispr Flo
 
 ## Highlights
 
-- **Real-Time Dictation (No Offline Bloat):** Uses Gemini Live streaming directly for fast, accurate **Smart** formatting or **Verbatim** transcription.
+- **Real-Time Dictation:** The live text from Gemini Live is a preview. When you stop, `gemini-transcribe-1` reads the whole recording again and writes the final text. By default you get your words **as spoken**; **Tidy up** lets Google remove fillers and fix grammar.
+- **Translation:** Works from the finished transcript. Gemma 4 comes first and four other models follow if it is over its limit or retired. You can choose another model in Settings.
+- **Compare:** In the Audio Vault, run any recording through the 2.4.0 method and the current one, side by side.
 - **Global Hotkeys:**
   - **Push-to-Talk:** Hold `Right Alt`, speak, release to paste into the active text box (or copy to clipboard).
   - **Hands-Free Toggle:** Press `Right Ctrl + Right Alt` to start, press again to stop.
   - **Translate:** Hold `Left Alt`, speak, release to paste the translation. `Alt+Tab` and other Alt shortcuts keep working. If you drag or scroll with Alt in a video editor, turn Translate off in Settings.
   - **Cancel:** Press `Esc` while dictating. The recording is discarded.
 - **Minimal Floating HUD Pill (No Outer Glow):**
-  - Clean, compact **Liquid Glass** pill docked at the top center of your screen with **zero outer glow** — looks crisp on both pure white and dark screens.
+  - A small piece of glass at the top center of your screen that bends the desktop behind it and adapts to light and dark backgrounds.
   - Strictly click-only on the pill surface (never blocks surrounding screen clicks or hovers away).
   - Click the pill directly to toggle hands-free dictation, with 12 switchable minimal styles.
 - **5-Slot API Key Pool:** Add 1 to 5 Google AI Studio keys with automatic health checks and seamless fallback rotation. Keys stay locally on your device.
@@ -60,6 +62,8 @@ pnpm --dir apps/desktop tauri build --runner cargo-xwin --target x86_64-pc-windo
 
 - Your voice is streamed to Google's Gemini API under your own API key while you dictate. Google's terms for that key apply. There is no Justsay server in between.
 - Translate sends the transcript to Gemini as well. **Auto-Learn English Words** is off by default; when on, it sends recent transcripts to Gemini.
+- Google may use what you send with a free key to improve its products. Final transcription asks Google not to store the request.
+- To draw the glass, the pill copies the pixels directly behind it. They stay in memory and are never saved or sent. While this is on, the pill does not appear in screenshots or recordings. You can turn it off in Settings.
 - Recordings and transcripts are stored on your PC, for 30 days unless you change this in Settings. They are not encrypted.
 - On Windows, API keys are encrypted for your Windows account (DPAPI). Version 2.4.0 stored them as plain text in `keys.json`; they are encrypted the first time a newer version starts. After that, version 2.4.0 can no longer read them.
 

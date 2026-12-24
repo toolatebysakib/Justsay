@@ -14,6 +14,7 @@ import type {
   PortableConfigBundle,
   RotationStrategy,
   SimulateHudParams,
+  VaultComparison,
   VaultEntry,
 } from './types';
 
@@ -91,7 +92,11 @@ export const DEFAULT_APP_CONFIG: AppConfig = {
   pushToTalkShortcut: 'Right Alt',
   toggleShortcut: 'Right Ctrl+Right Alt',
   microphoneDevice: null,
-  transcriptionMode: 'SMART',
+  transcriptionMode: 'VERBATIM',
+  finalPassEnabled: true,
+  liveGlass: true,
+  pillMotion: 'auto',
+  translateModel: '',
   vadMode: 'auto',
   languageCodes: [],
   customVocabulary: [
@@ -296,7 +301,7 @@ function buildInitialVault(): VaultEntry[] {
   ];
 }
 
-export function createIdleHud(mode: AppConfig['transcriptionMode'] = 'SMART'): HudState {
+export function createIdleHud(mode: AppConfig['transcriptionMode'] = 'VERBATIM'): HudState {
   return {
     status: 'idle',
     mode,
@@ -1015,6 +1020,23 @@ class BrowserPreviewController {
     const b64 = generateSynthesizedWavBase64(durationMs, id);
     this.wavCache.set(id, b64);
     return b64;
+  }
+
+  async compareVaultEntry(id: string, translate: boolean): Promise<VaultComparison> {
+    await new Promise((r) => setTimeout(r, 900));
+    const text = this.state.vault.find((entry) => entry.id === id)?.transcript ?? '';
+    return {
+      transcripts: [
+        { name: 'Version 2.4.0 (live, Smart)', text: text.replace(/^\S+\s/, ''), error: null, elapsedMs: 4100 },
+        { name: 'Now (final pass)', text, error: null, elapsedMs: 1900 },
+      ],
+      translations: translate
+        ? [
+            { name: 'Translation of the old text (gemini-3.5-flash-lite)', text: 'Sample translation.', error: null, elapsedMs: 900 },
+            { name: 'Translation of the new text', text: null, error: 'Sample error: limit reached on every key.', elapsedMs: 700 },
+          ]
+        : [],
+    };
   }
 
   async retranscribeVaultEntry(id: string): Promise<VaultEntry> {

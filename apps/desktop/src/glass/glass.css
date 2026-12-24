@@ -1,0 +1,264 @@
+/* The glass itself is drawn on the canvas. This file only places the content on it. */
+.glass-stage {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  color: #fff;
+  transition: color 180ms ease;
+}
+
+.glass-stage.on-light {
+  color: #101114;
+}
+
+.glass-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+.glass-pill,
+.glass-drop {
+  position: relative;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 999px;
+}
+
+.glass-pill {
+  appearance: none;
+  border: 0;
+  margin: 0;
+  background: none;
+  color: inherit;
+  font-family: var(--font-sans);
+  cursor: pointer;
+}
+
+.glass-pill:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 2px;
+}
+
+.glass-content {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: transform 160ms cubic-bezier(0.2, 0.9, 0.3, 1.2);
+  animation: glass-in 240ms cubic-bezier(0.2, 0.8, 0.2, 1) 50ms backwards;
+}
+
+.glass-pill:active .glass-content {
+  transform: scale(0.9);
+}
+
+@keyframes glass-in {
+  from {
+    opacity: 0;
+    transform: scale(0.72);
+    filter: blur(5px);
+  }
+}
+
+/* Idle: a small drop that waits. */
+.glass-pill.state-idle.size-micro {
+  width: 54px;
+  height: 14px;
+}
+.glass-pill.state-idle.size-compact {
+  width: 66px;
+  height: 18px;
+}
+.glass-pill.state-idle.size-standard {
+  width: 80px;
+  height: 22px;
+}
+.glass-pill.state-idle:hover.size-compact {
+  width: 76px;
+  height: 22px;
+}
+.glass-pill.state-idle:hover.size-micro {
+  width: 62px;
+  height: 17px;
+}
+.glass-pill.state-idle:hover.size-standard {
+  width: 92px;
+  height: 26px;
+}
+
+.glass-idle {
+  width: 18px;
+  height: 3px;
+  border-radius: 9px;
+  background: currentColor;
+  opacity: 0.72;
+}
+
+/* Everything else has one height per size. */
+.glass-pill {
+  height: 36px;
+  padding: 0 18px;
+}
+.glass-pill.size-micro {
+  height: 30px;
+  padding: 0 14px;
+}
+.glass-pill.size-standard {
+  height: 44px;
+  padding: 0 22px;
+}
+.glass-pill.state-idle {
+  padding: 0;
+}
+.glass-pill.state-inserted {
+  padding: 0;
+  width: 46px;
+}
+.glass-pill.state-inserted.size-micro {
+  width: 40px;
+}
+.glass-pill.state-inserted.size-standard {
+  width: 54px;
+}
+.glass-pill.state-error,
+.glass-pill.state-copied_fallback {
+  padding: 0 14px 0 12px;
+  max-width: 264px;
+}
+
+.glass-drop {
+  width: 36px;
+  height: 36px;
+  animation: glass-in 260ms cubic-bezier(0.2, 0.8, 0.2, 1) 90ms backwards;
+}
+.glass-drop.size-micro {
+  width: 30px;
+  height: 30px;
+}
+.glass-drop.size-standard {
+  width: 44px;
+  height: 44px;
+}
+
+.glass-dots {
+  display: inline-flex;
+  gap: 6px;
+  padding: 0 6px;
+}
+
+.glass-dots i {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: currentColor;
+  animation: glass-dot 1.2s ease-in-out infinite;
+}
+.glass-dots i:nth-child(2) {
+  animation-delay: 0.16s;
+}
+.glass-dots i:nth-child(3) {
+  animation-delay: 0.32s;
+}
+
+@keyframes glass-dot {
+  0%,
+  70%,
+  100% {
+    opacity: 0.62;
+  }
+  35% {
+    opacity: 1;
+    transform: translateY(-2.5px);
+  }
+}
+
+.glass-check path {
+  stroke-dasharray: 16;
+  animation: glass-check 300ms cubic-bezier(0.3, 0.8, 0.3, 1) 90ms backwards;
+}
+
+@keyframes glass-check {
+  from {
+    stroke-dashoffset: 16;
+  }
+}
+
+.glass-message {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: -0.005em;
+  white-space: nowrap;
+}
+
+.glass-message svg {
+  flex: none;
+}
+
+.on-dark .is-error svg {
+  color: #ff9a92;
+}
+.on-light .is-error svg {
+  color: #b3160c;
+}
+.on-dark .is-done svg,
+.on-dark .glass-check {
+  color: #6ff0a5;
+}
+.on-light .is-done svg,
+.on-light .glass-check {
+  color: #04702f;
+}
+.on-dark .glass-drop {
+  color: #cfe0ff;
+}
+.on-light .glass-drop {
+  color: #0b3fae;
+}
+
+.calm .glass-dots i {
+  animation-name: glass-dot-calm;
+}
+
+@keyframes glass-dot-calm {
+  0%,
+  70%,
+  100% {
+    opacity: 0.62;
+  }
+  35% {
+    opacity: 1;
+  }
+}
+
+.calm .glass-content,
+.calm .glass-drop {
+  animation-name: glass-in-calm;
+}
+
+@keyframes glass-in-calm {
+  from {
+    opacity: 0;
+  }
+}
+
+/* No WebGL at all: a plain dark pill. */
+.no-webgl .glass-canvas {
+  display: none;
+}
+.no-webgl .glass-pill,
+.no-webgl .glass-drop {
+  background: rgba(22, 23, 27, 0.92);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.24);
+}

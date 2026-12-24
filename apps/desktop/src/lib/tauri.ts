@@ -16,6 +16,7 @@ import type {
   PortableConfigBundle,
   RotationStrategy,
   SimulateHudParams,
+  VaultComparison,
   VaultEntry,
 } from './types';
 
@@ -25,7 +26,7 @@ export function hasTauri(): boolean {
   return Boolean(win.__TAURI_INTERNALS__ || win.__TAURI__);
 }
 
-function normalizeHudState(raw: unknown, fallbackMode: AppConfig['transcriptionMode'] = 'SMART'): HudState {
+function normalizeHudState(raw: unknown, fallbackMode: AppConfig['transcriptionMode'] = 'VERBATIM'): HudState {
   if (!raw || typeof raw !== 'object') {
     return createIdleHud(fallbackMode);
   }
@@ -341,6 +342,14 @@ export async function retranscribeVaultEntry(id: string): Promise<VaultEntry> {
     return getBrowserPreview().retranscribeVaultEntry(id);
   }
   return invoke<VaultEntry>('retranscribe_vault_entry', { id });
+}
+
+/** Runs one recording through the old and the new method. Uses the user's keys, saves nothing. */
+export async function compareVaultEntry(id: string, translate: boolean): Promise<VaultComparison> {
+  if (!hasTauri()) {
+    return getBrowserPreview().compareVaultEntry(id, translate);
+  }
+  return invoke<VaultComparison>('compare_vault_entry', { id, translate });
 }
 
 export async function deleteVaultEntry(id: string): Promise<boolean> {

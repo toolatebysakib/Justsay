@@ -140,7 +140,7 @@ export function OverviewTab({
               aria-pressed={config.transcriptionMode === 'SMART'}
               onClick={() => void handleModeChange('SMART')}
             >
-              Smart
+              Tidy up
             </button>
             <button
               type="button"
@@ -148,7 +148,7 @@ export function OverviewTab({
               aria-pressed={config.transcriptionMode === 'VERBATIM'}
               onClick={() => void handleModeChange('VERBATIM')}
             >
-              Verbatim
+              As spoken
             </button>
           </div>
         </div>

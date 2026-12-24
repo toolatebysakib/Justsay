@@ -170,6 +170,70 @@ function formatChordTokens(tokens: Iterable<string>): string {
   return unique.join('+');
 }
 
+/** Recommended order of the app. Figures and dates are in crates/kotha-core/src/translate.rs. */
+const TRANSLATE_MODELS = [
+  'gemma-4-31b-it',
+  'gemma-4-26b-a4b-it',
+  'gemini-3.5-flash-lite',
+  'gemini-3.1-flash-lite',
+  'gemini-4-hydrogen',
+];
+
+function TranslateModelField({
+  config,
+  onUpdateConfig,
+}: Pick<SettingsTabProps, 'config' | 'onUpdateConfig'>) {
+  const saved = config.translateModel ?? '';
+  const [custom, setCustom] = useState(saved !== '' && !TRANSLATE_MODELS.includes(saved));
+  const [draft, setDraft] = useState(saved);
+  const save = (translateModel: string) => void onUpdateConfig({ ...config, translateModel });
+
+  return (
+    <div style={{ marginTop: 12 }}>
+      <div className="switch-row" style={{ marginBottom: 0 }}>
+        <label className="switch-label" htmlFor="translate-model">
+          Translation model
+        </label>
+        <select
+          id="translate-model"
+          className="select"
+          style={{ width: 210 }}
+          value={custom ? 'custom' : saved}
+          onChange={(e) => {
+            setCustom(e.target.value === 'custom');
+            if (e.target.value !== 'custom') save(e.target.value);
+          }}
+        >
+          <option value="">Automatic (Gemma 4 first)</option>
+          {TRANSLATE_MODELS.map((model) => (
+            <option key={model} value={model}>
+              {model}
+            </option>
+          ))}
+          <option value="custom">Other model…</option>
+        </select>
+      </div>
+      {custom && (
+        <input
+          className="input"
+          style={{ marginTop: 8 }}
+          value={draft}
+          placeholder="Model name from AI Studio"
+          aria-label="Name of another translation model"
+          spellCheck={false}
+          onChange={(e) => setDraft(e.target.value)}
+          onBlur={() => save(draft.trim())}
+          onKeyDown={(e) => e.key === 'Enter' && save(draft.trim())}
+        />
+      )}
+      <p className="setting-hint">
+        If a model reaches its limit or is retired, the next one is used. Your own limits are listed at
+        aistudio.google.com/rate-limit.
+      </p>
+    </div>
+  );
+}
+
 export function SettingsTab({
   config,
   microphones,
@@ -501,7 +565,7 @@ export function SettingsTab({
                     void onUpdateConfig({ ...config, transcriptionMode: 'SMART' })
                   }
                 >
-                  Smart Format
+                  Tidy up
                 </button>
                 <button
                   type="button"
@@ -511,9 +575,14 @@ export function SettingsTab({
                     void onUpdateConfig({ ...config, transcriptionMode: 'VERBATIM' })
                   }
                 >
-                  Verbatim
+                  As spoken
                 </button>
               </div>
+              <p className="setting-hint">
+                {config.transcriptionMode === 'SMART'
+                  ? 'Google removes fillers, fixes grammar and follows phrases like “remove that”. It can change your words.'
+                  : 'Your own words, in the language you spoke.'}
+              </p>
             </div>
           </div>
 
@@ -551,6 +620,56 @@ export function SettingsTab({
               </button>
             </div>
           </div>
+
+          <div className="field">
+            <label className="field-label" htmlFor="spoken-languages">
+              Languages you speak
+            </label>
+            <select
+              id="spoken-languages"
+              className="select"
+              value={config.languageCodes.join(',')}
+              onChange={(e) =>
+                void onUpdateConfig({
+                  ...config,
+                  languageCodes: e.target.value ? e.target.value.split(',') : [],
+                })
+              }
+            >
+              <option value="">Detect automatically</option>
+              <option value="bn-BD,en-US">Bangla and English</option>
+              <option value="bn-BD">Bangla only</option>
+              <option value="en-US">English only</option>
+              {!['', 'bn-BD,en-US', 'bn-BD', 'en-US'].includes(config.languageCodes.join(',')) && (
+                <option value={config.languageCodes.join(',')}>{config.languageCodes.join(', ')}</option>
+              )}
+            </select>
+            <p className="setting-hint">
+              If Bangla comes out in another script, choose your languages here.
+            </p>
+          </div>
+        </div>
+
+        <div className="switch-row" style={{ marginTop: 12, marginBottom: 0 }}>
+          <div>
+            <div className="switch-label">Check the whole recording before pasting</div>
+            <p className="setting-hint">
+              The live text is a preview. A second, more careful model writes the final text. Google
+              lists 300 free requests a day for it; after that the live text is used.
+            </p>
+          </div>
+          <button
+            type="button"
+            className={`switch ${config.finalPassEnabled !== false ? 'on' : ''}`}
+            role="switch"
+            aria-checked={config.finalPassEnabled !== false}
+            aria-label="Check the whole recording before pasting"
+            onClick={() =>
+              void onUpdateConfig({ ...config, finalPassEnabled: config.finalPassEnabled === false })
+            }
+          >
+            <span className="switch-thumb" />
+          </button>
         </div>
       </section>
 
@@ -585,6 +704,7 @@ export function SettingsTab({
             <option value="Chinese">Chinese</option>
           </select>
         </div>
+        <TranslateModelField config={config} onUpdateConfig={onUpdateConfig} />
       </section>
 
       {/* Audio Vault Storage Folder */}
@@ -723,6 +843,48 @@ export function SettingsTab({
           value={config.hudStyle}
           onSelect={(hudStyle) => void onUpdateConfig({ ...config, hudStyle })}
         />
+
+        <div className="switch-row" style={{ marginTop: 12 }}>
+          <div>
+            <div className="switch-label">Bend the desktop behind the pill</div>
+            <p className="setting-hint">
+              Copies the small area behind the pill to draw the glass. It stays in memory and is never
+              saved or sent. While this is on, the pill is missing from screenshots and recordings.
+            </p>
+          </div>
+          <button
+            type="button"
+            className={`switch ${config.liveGlass !== false ? 'on' : ''}`}
+            role="switch"
+            aria-checked={config.liveGlass !== false}
+            aria-label="Bend the desktop behind the pill"
+            onClick={() => void onUpdateConfig({ ...config, liveGlass: config.liveGlass === false })}
+          >
+            <span className="switch-thumb" />
+          </button>
+        </div>
+
+        <div className="switch-row" style={{ marginTop: 12 }}>
+          <label className="switch-label" htmlFor="pill-motion">
+            Pill movement
+          </label>
+          <select
+            id="pill-motion"
+            className="select"
+            style={{ width: 170 }}
+            value={config.pillMotion ?? 'auto'}
+            onChange={(e) =>
+              void onUpdateConfig({
+                ...config,
+                pillMotion: e.target.value as AppConfig['pillMotion'],
+              })
+            }
+          >
+            <option value="auto">Follow Windows</option>
+            <option value="always">Liquid</option>
+            <option value="calm">Calm</option>
+          </select>
+        </div>
 
         <div className="switch-row" style={{ marginTop: 12 }}>
           <div className="switch-label">Keep idle pill docked</div>

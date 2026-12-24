@@ -1,5 +1,6 @@
 pub mod app_icons;
 pub mod audio_capture;
+pub mod backdrop;
 pub mod hotkey;
 pub mod injector;
 pub mod sound_fx;
@@ -14,7 +15,7 @@ use kotha_core::{
     default_data_dir, sync_english_vocab_with_hydrogen, test_api_key, transcribe_saved_wav,
     update_vault_entry_transcript, ApiKeyPool, KothaError, FailureReason, ApiKeyPublicInfo, AppConfig, AudioVault,
     HydrogenState, HydrogenStatusSnapshot, HydrogenSyncOutcome, KeyTestResult, LiveSession,
-    LiveSessionEvent, LiveSessionOptions, LiveTypingMode, PortableConfigBundle, RotationStrategy,
+    LiveSessionEvent, LiveSessionOptions, ReplayResult, LiveTypingMode, PortableConfigBundle, RotationStrategy,
     SessionSetupOptions, TranscriptionMode, VadMode, VaultEntry, GEMINI_TRANSCRIBE_LIVE_MODEL_ID,
 };
 use serde::{Deserialize, Serialize};
@@ -187,6 +188,7 @@ struct TrayHandles {
 
 pub struct AppState {
     data_dir: PathBuf,
+    last_backdrop: backdrop::LastCopy,
     config_path: PathBuf,
     keys_path: PathBuf,
     hydrogen_path: PathBuf,
@@ -257,6 +259,7 @@ impl AppState {
         let initial_hud = HudStatePayload::idle(&config);
 
         Ok(Self {
+            last_backdrop: Default::default(),
             data_dir,
             config_path,
             keys_path,
@@ -562,11 +565,15 @@ async fn start_dictation_internal(
     }
 
     let cfg = state.current_config();
-    let is_voice_edit = cfg.transcription_mode == TranscriptionMode::Smart
-        && source_text
-            .as_deref()
-            .map(|s| !s.trim().is_empty())
-            .unwrap_or(false);
+    let is_voice_edit = source_text
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    // Only SMART follows spoken instructions about an existing text.
+    let transcription_mode = if is_voice_edit {
+        TranscriptionMode::Smart
+    } else {
+        cfg.transcription_mode
+    };
     let generation = state.hud_generation.fetch_add(1, Ordering::SeqCst) + 1;
 
     // Detect foreground target app BEFORE showing HUD overlay
@@ -607,7 +614,7 @@ async fn start_dictation_internal(
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<LiveSessionEvent>();
     let live_opts = LiveSessionOptions {
         setup: SessionSetupOptions {
-            mode: cfg.transcription_mode,
+            mode: transcription_mode,
             vad_mode: cfg.vad_mode,
             custom_vocabulary: cfg.custom_vocabulary.clone(),
             language_codes: cfg.language_codes.clone(),
@@ -615,6 +622,9 @@ async fn start_dictation_internal(
             resumption_handle: None,
         },
         debug_drop_after_bytes: None,
+        // With live typing the words are already in the window: rewriting them would be worse.
+        final_pass: cfg.final_pass_enabled
+            && (translate_mode || is_test_pad || cfg.live_typing_mode == LiveTypingMode::Off),
     };
 
     let live_session = match LiveSession::start(
@@ -901,7 +911,7 @@ async fn start_dictation_internal(
             started_at,
             target_app,
             test_pad_mode: is_test_pad,
-            mode: cfg.transcription_mode,
+            mode: transcription_mode,
             vad_mode: cfg.vad_mode,
             live_typing_mode,
             live_typed_text,
@@ -935,6 +945,9 @@ fn watch_for_lost_key_release(app: AppHandle, generation: u64) {
         }
     });
 }
+
+/// How long to keep recording after the key was released.
+const LAST_SYLLABLE: Duration = Duration::from_millis(220);
 
 /// Below this level the recording holds no sound at all, not even room noise: the microphone is
 /// muted, or Windows does not let the app use it.
@@ -980,7 +993,6 @@ async fn stop_recording(app: &AppHandle, state: &AppState) -> Result<StoppedDict
     let window_at_stop = injector::detect_foreground_app().and_then(|a| a.hwnd);
 
     let cfg = state.current_config();
-    sound_fx::play(sound_fx::SoundCue::End, cfg.sound_effects_enabled);
     let generation = state.hud_generation.fetch_add(1, Ordering::SeqCst) + 1;
 
     // Emit minimal Processing state while finalizing audio & transcript
@@ -998,10 +1010,12 @@ async fn stop_recording(app: &AppHandle, state: &AppState) -> Result<StoppedDict
     // Stop mic capture synchronously on blocking pool (flushes trailing partial PCM < 100ms)
     if let Some(mut cap) = active.audio_capture.take() {
         let _ = tokio::task::spawn_blocking(move || {
-            cap.stop();
+            cap.stop_after(LAST_SYLLABLE);
         })
         .await;
     }
+    // Only now, or the sound would be in the recording.
+    sound_fx::play(sound_fx::SoundCue::End, cfg.sound_effects_enabled);
 
     Ok(StoppedDictation {
         active,
@@ -1066,19 +1080,18 @@ async fn finish_dictation(
     let mut translation_failed = false;
     let final_transcript = if active.trigger == ActiveTrigger::Translate && !raw_transcript.is_empty()
     {
-        match kotha_core::live_client::translate_text_with_failover(
+        match kotha_core::translate_text(
             &state.key_pool,
             Some(state.keys_path.as_path()),
             &raw_transcript,
             &cfg.translate_target_language,
+            &cfg.translate_model,
         )
         .await
         {
-            Ok(translated) if !translated.trim().is_empty() => translated.trim().to_string(),
-            other => {
-                if let Err(e) = other {
-                    tracing::warn!("Translation fallback to raw transcript: {e}");
-                }
+            Ok(translated) => translated.text,
+            Err(e) => {
+                tracing::warn!("Translation failed, using the transcript: {e}");
                 translation_failed = true;
                 raw_transcript.clone()
             }
@@ -1950,18 +1963,32 @@ async fn retranscribe_vault_entry(
         resumption_handle: None,
     };
 
-    let replay = transcribe_saved_wav(
-        state.key_pool.clone(),
-        Some(state.keys_path.clone()),
-        &wav_path,
-        &setup,
-        None,
-    )
-    .await
-    .map_err(|e| {
-        emit_keys_updated(&app, &state);
-        e.to_string()
-    })?;
+    let accurate = if cfg.final_pass_enabled {
+        transcribe_wav_accurately(&state, &wav_path, &setup).await.ok()
+    } else {
+        None
+    };
+    let replay = match accurate.filter(|t| !t.text.is_empty()) {
+        Some(t) => ReplayResult {
+            transcript: t.text,
+            detected_language: t.detected_language,
+            api_key_slot: t.slot,
+            complete: true,
+            latency_ms: 0,
+        },
+        None => transcribe_saved_wav(
+            state.key_pool.clone(),
+            Some(state.keys_path.clone()),
+            &wav_path,
+            &setup,
+            None,
+        )
+        .await
+        .map_err(|e| {
+            emit_keys_updated(&app, &state);
+            e.to_string()
+        })?,
+    };
 
     let final_text = if replay.transcript.trim().is_empty() {
         String::new()
@@ -1994,6 +2021,186 @@ async fn retranscribe_vault_entry(
     emit_vault_updated(&app, &state);
     emit_keys_updated(&app, &state);
     Ok(entry)
+}
+
+async fn transcribe_wav_accurately(
+    state: &AppState,
+    wav_path: &std::path::Path,
+    setup: &SessionSetupOptions,
+) -> Result<kotha_core::FinalTranscript, String> {
+    let (_rate, pcm) = kotha_core::read_wav_pcm16(wav_path).map_err(|e| e.to_string())?;
+    kotha_core::transcribe_recording(&state.key_pool, Some(state.keys_path.as_path()), &pcm, setup)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// One way of transcribing or translating, for the comparison in the Vault.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ComparedText {
+    name: String,
+    text: Option<String>,
+    error: Option<String>,
+    elapsed_ms: u64,
+}
+
+impl ComparedText {
+    fn new(name: impl Into<String>, started: Instant, result: Result<String, String>) -> Self {
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        let (text, error) = match result {
+            Ok(text) => (Some(text), None),
+            Err(error) => (None, Some(error)),
+        };
+        Self { name: name.into(), text, error, elapsed_ms }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct VaultComparison {
+    transcripts: Vec<ComparedText>,
+    translations: Vec<ComparedText>,
+}
+
+/// Runs a saved recording through the method of version 2.4.0 and through the current one, so the
+/// user can judge on their own voice. Changes nothing in the Vault.
+#[tauri::command]
+async fn compare_vault_entry(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    translate: bool,
+) -> Result<VaultComparison, String> {
+    let entry = state
+        .vault
+        .get_entry(&id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "This recording no longer exists.".to_string())?;
+    let wav_path = state.vault.wav_path(&entry.wav_filename);
+    if !wav_path.exists() {
+        return Err("The audio file is missing.".to_string());
+    }
+    let cfg = state.current_config();
+    let setup = |mode, language_codes| SessionSetupOptions {
+        mode,
+        vad_mode: cfg.vad_mode,
+        custom_vocabulary: cfg.custom_vocabulary.clone(),
+        language_codes,
+        source_text: None,
+        resumption_handle: None,
+    };
+
+    let started = Instant::now();
+    let before = transcribe_saved_wav(
+        state.key_pool.clone(),
+        Some(state.keys_path.clone()),
+        &wav_path,
+        &setup(TranscriptionMode::Smart, Vec::new()),
+        None,
+    )
+    .await
+    .map(|r| r.transcript)
+    .map_err(|e| e.to_string());
+    let mut transcripts = vec![ComparedText::new("Version 2.4.0 (live, Smart)", started, before.clone())];
+
+    let started = Instant::now();
+    let after = transcribe_wav_accurately(
+        &state,
+        &wav_path,
+        &setup(cfg.transcription_mode, cfg.language_codes.clone()),
+    )
+    .await
+    .map(|t| t.text);
+    transcripts.push(ComparedText::new("Now (final pass)", started, after.clone()));
+
+    let mut translations = Vec::new();
+    if translate {
+        // Version 2.4.0 asked for gemini-2.5-flash. Google now answers those requests with
+        // gemini-3.5-flash-lite.
+        for (name, source, model) in [
+            ("Translation of the old text", &before, "gemini-3.5-flash-lite"),
+            ("Translation of the new text", &after, cfg.translate_model.as_str()),
+        ] {
+            let Ok(source) = source else { continue };
+            let started = Instant::now();
+            let result = kotha_core::translate_text(
+                &state.key_pool,
+                Some(state.keys_path.as_path()),
+                source,
+                &cfg.translate_target_language,
+                model,
+            )
+            .await;
+            let used = result.as_ref().map(|t| t.model.clone()).unwrap_or_default();
+            let label = if used.is_empty() { name.to_string() } else { format!("{name} ({used})") };
+            translations.push(ComparedText::new(
+                label,
+                started,
+                result.map(|t| t.text).map_err(|e| e.to_string()),
+            ));
+        }
+    }
+    emit_keys_updated(&app, &state);
+    Ok(VaultComparison { transcripts, translations })
+}
+
+/// The pixels behind the pill for the glass effect. See `backdrop`.
+#[tauri::command(async)]
+fn grab_backdrop(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    force: bool,
+) -> tauri::ipc::Response {
+    tauri::ipc::Response::new(copy_backdrop(&window, &state, (x, y, width, height), force))
+}
+
+#[cfg(windows)]
+fn copy_backdrop(
+    window: &tauri::WebviewWindow,
+    state: &AppState,
+    rect: (f64, f64, f64, f64),
+    force: bool,
+) -> Vec<u8> {
+    use backdrop::{answer, answer_pixels, platform, Answer};
+    if window.label() != "overlay" {
+        return answer(Answer::Unavailable);
+    }
+    let (Ok(hwnd), Ok(scale)) = (window.hwnd(), window.scale_factor()) else {
+        return answer(Answer::Unavailable);
+    };
+    let hwnd = hwnd.0 as windows_sys::Win32::Foundation::HWND;
+    let enabled = state.current_config().live_glass;
+    if !platform::exclude_from_capture(hwnd, enabled) || !enabled {
+        return answer(Answer::Unavailable);
+    }
+    let Some(bounds) = platform::window_rect(hwnd) else {
+        return answer(Answer::Hidden);
+    };
+    if platform::full_screen_program_is_running() {
+        return answer(Answer::Unavailable);
+    }
+    let Some(area) = backdrop::area_in_window(bounds, scale, rect) else {
+        return answer(Answer::Unavailable);
+    };
+    match platform::copy_screen(area) {
+        Some(pixels) if state.last_backdrop.is_new(area, &pixels, force) => answer_pixels(area, &pixels),
+        Some(_) => answer(Answer::Unchanged),
+        None => answer(Answer::Unavailable),
+    }
+}
+
+#[cfg(not(windows))]
+fn copy_backdrop(
+    _window: &tauri::WebviewWindow,
+    _state: &AppState,
+    _rect: (f64, f64, f64, f64),
+    _force: bool,
+) -> Vec<u8> {
+    backdrop::answer(backdrop::Answer::Unavailable)
 }
 
 #[tauri::command]
@@ -2139,7 +2346,7 @@ fn setup_tray(app: &AppHandle, cfg: &AppConfig) -> Result<(), String> {
     let mode_smart_item = CheckMenuItem::with_id(
         app,
         "mode_smart",
-        "Smart Mode",
+        "Tidy up my words",
         true,
         cfg.transcription_mode == TranscriptionMode::Smart,
         None::<&str>,
@@ -2148,7 +2355,7 @@ fn setup_tray(app: &AppHandle, cfg: &AppConfig) -> Result<(), String> {
     let mode_verbatim_item = CheckMenuItem::with_id(
         app,
         "mode_verbatim",
-        "Verbatim Mode",
+        "Write as spoken",
         true,
         cfg.transcription_mode == TranscriptionMode::Verbatim,
         None::<&str>,
@@ -2350,6 +2557,8 @@ pub fn run() {
             get_vault_audio_base64,
             get_app_icons_map,
             retranscribe_vault_entry,
+            compare_vault_entry,
+            grab_backdrop,
             delete_vault_entry,
             list_microphones,
             export_portable_config,
@@ -2458,13 +2667,15 @@ async fn translate_text(
 ) -> Result<String, String> {
     let cfg = state.current_config();
     let target = target_language.unwrap_or(cfg.translate_target_language);
-    kotha_core::live_client::translate_text_with_failover(
+    kotha_core::translate_text(
         &state.key_pool,
         Some(state.keys_path.as_path()),
         &text,
         &target,
+        &cfg.translate_model,
     )
     .await
+    .map(|t| t.text)
     .map_err(|e| e.to_string())
 }
 

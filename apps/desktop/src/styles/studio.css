@@ -2515,3 +2515,53 @@ button.vault-transcript.clamped {
     transition-duration: 0.01ms !important;
   }
 }
+
+.setting-hint {
+  margin: 5px 0 0;
+  font-size: 14px;
+  line-height: 1.45;
+  color: var(--ink-secondary);
+}
+
+.compare {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-strong);
+}
+
+.compare-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 14px;
+  margin-bottom: 14px;
+}
+
+.compare-column h4 {
+  margin: 0 0 4px;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.compare-column h4 span {
+  font-weight: 400;
+  color: var(--ink-secondary);
+}
+
+.compare-column p {
+  margin: 0;
+  font-size: 15px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.compare-column .compare-error {
+  color: var(--ink-secondary);
+  font-style: italic;
+}
+
+.switch-row > .select {
+  min-width: 0;
+  max-width: 60%;
+}
