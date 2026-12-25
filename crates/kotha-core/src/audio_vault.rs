@@ -31,6 +31,9 @@ pub struct VaultEntry {
     pub api_key_slot: Option<usize>,
     pub session_recovered: bool,
     pub word_count: usize,
+    /// The language of the Translate key, so that a second try translates as well.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub translate_to: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -534,6 +537,7 @@ impl AudioVault {
                             api_key_slot: None,
                             session_recovered: true,
                             word_count: 0,
+                            translate_to: None,
                         });
                         recovered += 1;
                     }
@@ -636,6 +640,7 @@ mod tests {
             api_key_slot: Some(1),
             session_recovered: false,
             word_count: 2,
+            translate_to: None,
         };
         vault.upsert_entry(entry).unwrap();
         let items = vault.list_entries().unwrap();
@@ -693,6 +698,7 @@ mod tests {
             api_key_slot: Some(1),
             session_recovered: false,
             word_count: 1,
+            translate_to: None,
         }
     }
 

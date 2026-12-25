@@ -57,6 +57,24 @@ fn pause(api_key: &str, model: &str, duration: Duration) {
     }
 }
 
+/// When `model` answers again, if every one of `api_keys` has used up its limit for it.
+/// `None` while at least one key still works.
+pub fn limit_resets_in(model: &str, api_keys: &[String]) -> Option<Duration> {
+    let now = Instant::now();
+    let paused = pauses().lock().ok()?;
+    api_keys
+        .iter()
+        .map(|key| {
+            paused
+                .get(&(key.trim().to_string(), model.to_string()))
+                .map(|until| until.saturating_duration_since(now))
+                .filter(|left| !left.is_zero())
+        })
+        .collect::<Option<Vec<_>>>()?
+        .into_iter()
+        .min()
+}
+
 /// Google resets daily limits at midnight in California: 08:00 UTC, or 07:00 UTC in summer.
 /// The later of the two is used.
 fn until_daily_reset(now: DateTime<Utc>) -> Duration {
@@ -249,6 +267,18 @@ mod tests {
         assert_eq!(limit_pause(day, evening), Duration::from_secs(12 * 3600));
         assert_eq!(limit_pause("not json", now), DEFAULT_LIMIT_PAUSE);
         assert_eq!(limit_pause(r#"{"error":{"details":[{"retryDelay":"NaNs"}]}}"#, now), DEFAULT_LIMIT_PAUSE);
+    }
+
+    #[test]
+    fn the_reset_time_is_known_only_when_every_key_is_used_up() {
+        let keys = ["limit-a".to_string(), " limit-b ".to_string()];
+        assert_eq!(limit_resets_in("m", &[]), None);
+        pause("limit-a", "m", Duration::from_secs(500));
+        assert_eq!(limit_resets_in("m", &keys), None);
+        pause("limit-b", "m", Duration::from_secs(90));
+        let left = limit_resets_in("m", &keys).unwrap();
+        assert!(left <= Duration::from_secs(90) && left > Duration::from_secs(80));
+        assert_eq!(limit_resets_in("other", &keys), None);
     }
 
     #[test]

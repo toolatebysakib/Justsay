@@ -10,6 +10,7 @@ pub mod protocol;
 pub mod secrets;
 pub mod storage;
 pub mod translate;
+pub mod updates;
 
 pub use audio_vault::{
     build_wav_header, compute_pcm16_rms_dbfs, compute_pcm_levels, read_wav_pcm16, AudioVault,
@@ -43,4 +44,6 @@ pub use protocol::{
     TARGET_CHUNK_MS, TARGET_CHUNK_SAMPLES, TARGET_SAMPLE_RATE_HZ,
 };
 pub use final_pass::{transcribe_recording, FinalTranscript, FINAL_MODEL};
+pub use gemini_rest::limit_resets_in;
 pub use translate::{translate_text, Translation, TRANSLATE_MODELS};
+pub use updates::{check_for_update, UpdateInfo, DOWNLOAD_PAGE};

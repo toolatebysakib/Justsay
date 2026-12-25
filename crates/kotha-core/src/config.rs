@@ -176,6 +176,8 @@ pub struct AppConfig {
     /// Bend the desktop behind the pill like real glass. Hides the pill from screen recordings.
     pub live_glass: bool,
     pub pill_motion: PillMotion,
+    /// Ask GitHub now and then whether a newer version exists. Never installs anything.
+    pub check_for_updates: bool,
     /// Whether the user has dismissed the first-time AI Studio API key guide
     pub has_seen_onboarding: bool,
 }
@@ -226,6 +228,7 @@ impl Default for AppConfig {
             final_pass_enabled: true,
             live_glass: true,
             pill_motion: PillMotion::Auto,
+            check_for_updates: true,
             has_seen_onboarding: false,
         }
     }
@@ -444,18 +447,45 @@ impl AppConfig {
     pub fn apply_snippets(&self, input: &str) -> String {
         let mut out = input.to_string();
         for snip in &self.snippets {
-            let trig = snip.trigger.trim();
+            let trig = &one_form(snip.trigger.trim());
             let repl = snip.replacement.trim();
             if trig.is_empty() || repl.is_empty() {
                 continue;
             }
-            if out.eq_ignore_ascii_case(trig) {
+            // Only a text that contains such letters at all is rewritten.
+            let same_form = one_form(&out);
+            if same_form.eq_ignore_ascii_case(trig) {
                 return repl.to_string();
+            }
+            if contains_split_letter(&out) && replace_phrase(&same_form, trig, repl) != same_form {
+                out = same_form;
             }
             out = replace_phrase(&out, trig, repl);
         }
         out
     }
+}
+
+/// The Bangla letters ড়, ঢ় and য় can be stored as one character or as two, and look the same on
+/// screen. The keyboard and Google do not always choose the same form.
+const SPLIT_LETTERS: [(&str, &str); 3] = [
+    ("\u{09a1}\u{09bc}", "\u{09dc}"),
+    ("\u{09a2}\u{09bc}", "\u{09dd}"),
+    ("\u{09af}\u{09bc}", "\u{09df}"),
+];
+
+fn contains_split_letter(text: &str) -> bool {
+    SPLIT_LETTERS.iter().any(|(two, _)| text.contains(two))
+}
+
+fn one_form(text: &str) -> String {
+    SPLIT_LETTERS.iter().fold(text.to_string(), |t, (two, one)| t.replace(two, one))
+}
+
+/// Whether `c` belongs to a word. Rust does not count the Bangla hasanta and nukta as letters, so
+/// "বল" would otherwise be found inside "বল্লাম".
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '\u{0980}'..='\u{09ff}' | '\u{200c}' | '\u{200d}')
 }
 
 /// Replaces every whole-phrase, case-insensitive occurrence of `phrase` in `text`.
@@ -479,10 +509,10 @@ fn replace_phrase(text: &str, phrase: &str, replacement: &str) -> String {
     let mut prev: Option<char> = None;
     let mut pos = 0;
     while let Some(current) = text[pos..].chars().next() {
-        let starts_word = !prev.is_some_and(char::is_alphanumeric);
+        let starts_word = !prev.is_some_and(is_word_char);
         if let Some(len) = starts_word.then(|| match_len(&text[pos..])).flatten() {
             let end = pos + len;
-            let ends_word = !text[end..].chars().next().is_some_and(char::is_alphanumeric);
+            let ends_word = !text[end..].chars().next().is_some_and(is_word_char);
             if ends_word {
                 out.push_str(replacement);
                 prev = text[pos..end].chars().next_back();
@@ -497,7 +527,12 @@ fn replace_phrase(text: &str, phrase: &str, replacement: &str) -> String {
     out
 }
 
+/// Where settings, keys and recordings are kept. `JUSTSAY_DATA_DIR` chooses another folder, for
+/// trying a build without touching the real data.
 pub fn default_data_dir() -> std::path::PathBuf {
+    if let Some(dir) = std::env::var_os("JUSTSAY_DATA_DIR").filter(|dir| !dir.is_empty()) {
+        return dir.into();
+    }
     if let Some(dirs) = directories::ProjectDirs::from("com", "kotha", "Kotha") {
         dirs.data_local_dir().to_path_buf()
     } else {
@@ -545,6 +580,24 @@ mod tests {
         }];
         assert_eq!(cfg.apply_snippets("my emails, My Email. my email"), "my emails, a@b.co. a@b.co");
         assert_eq!(cfg.apply_snippets("MY EMAIL"), "a@b.co");
+    }
+
+    #[test]
+    fn bangla_snippets_match_whole_words_in_either_spelling() {
+        let mut cfg = AppConfig::default();
+        cfg.snippets = vec![
+            TextSnippet { trigger: "বল".into(), replacement: "ball".into() },
+            TextSnippet { trigger: "আমার বাড়ি".into(), replacement: "House 7".into() },
+        ];
+        // Hasanta joins two letters of one word.
+        assert_eq!(cfg.apply_snippets("আমি বল্লাম"), "আমি বল্লাম");
+        assert_eq!(cfg.apply_snippets("একটা বল।"), "একটা ball।");
+        let one = "ঠিকানা আমার বা\u{09dc}ি।";
+        let two = "ঠিকানা আমার বা\u{09a1}\u{09bc}ি।";
+        assert_eq!(cfg.apply_snippets(one), "ঠিকানা House 7।");
+        assert_eq!(cfg.apply_snippets(two), "ঠিকানা House 7।");
+        let untouched = "হ\u{09af}\u{09bc}তো";
+        assert_eq!(cfg.apply_snippets(untouched), untouched);
     }
 
     #[test]

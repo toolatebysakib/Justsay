@@ -4,6 +4,7 @@
 //! rewrites grammar and obeys spoken "editing commands". This pass hears whole sentences and is
 //! asked for the words as they were spoken.
 
+use futures_util::{stream, StreamExt, TryStreamExt};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -25,6 +26,11 @@ const BYTES_PER_SECOND: usize = TARGET_SAMPLE_RATE_HZ as usize * 2;
 /// A request may be 20 MB, and base64 makes the audio a third larger.
 const MAX_PART_BYTES: usize = 6 * 60 * BYTES_PER_SECOND;
 const MIN_PART_BYTES: usize = 5 * 60 * BYTES_PER_SECOND;
+/// Parts of a long recording that are transcribed at the same time.
+const PARTS_AT_ONCE: usize = 3;
+/// A busy server usually says so at once, and then a second try is worth the wait.
+const QUICK_FAILURE: Duration = Duration::from_secs(4);
+const RETRY_PAUSE: Duration = if cfg!(test) { Duration::from_millis(20) } else { Duration::from_millis(700) };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FinalTranscript {
@@ -124,9 +130,16 @@ fn read_answer(answer: &Value) -> Option<(String, Option<String>)> {
     Some((text.trim().to_string(), language))
 }
 
-/// How long to wait for `bytes` of audio. Most of it is upload time.
-pub(crate) fn time_limit(bytes: usize) -> Duration {
+/// How long to wait for one request with `bytes` of audio. Most of it is upload time.
+fn part_time_limit(bytes: usize) -> Duration {
     Duration::from_millis((6_000 + (bytes / BYTES_PER_SECOND) as u64 * 250).min(60_000))
+}
+
+/// How long to wait for the transcript of a whole recording. Beyond one request the parts are sent
+/// in groups, and each group needs its own time.
+pub(crate) fn time_limit(bytes: usize) -> Duration {
+    let groups = bytes.div_ceil(MIN_PART_BYTES * PARTS_AT_ONCE).max(1);
+    part_time_limit(bytes) * groups as u32
 }
 
 async fn transcribe_part(
@@ -139,6 +152,7 @@ async fn transcribe_part(
     let body = request_body(pcm, setup);
     let mut tried = HashSet::new();
     let mut last_error = None;
+    let mut may_retry = true;
     loop {
         let selected = key_pool
             .lock()
@@ -156,7 +170,7 @@ async fn transcribe_part(
             continue;
         }
         let asked_at = Instant::now();
-        match post_json(client, &key, FINAL_MODEL, "/v1beta/interactions", &body, time_limit(pcm.len())).await {
+        match post_json(client, &key, FINAL_MODEL, "/v1beta/interactions", &body, part_time_limit(pcm.len())).await {
             Ok(answer) => {
                 let (text, detected_language) = read_answer(&answer)
                     .ok_or_else(|| KothaError::Protocol("Google's answer had no transcript".into()))?;
@@ -178,6 +192,11 @@ async fn transcribe_part(
                     }
                     RestFailureKind::LimitReached => last_error = Some(KothaError::RateLimited(failure.message)),
                     RestFailureKind::ModelUnavailable => last_error = Some(KothaError::Http(failure.message)),
+                    RestFailureKind::Transient if may_retry && asked_at.elapsed() < QUICK_FAILURE => {
+                        may_retry = false;
+                        tried.remove(&slot);
+                        tokio::time::sleep(RETRY_PAUSE).await;
+                    }
                     // Another key would get the same answer, and the live transcript is ready.
                     RestFailureKind::Rejected | RestFailureKind::Transient => {
                         return Err(KothaError::Http(failure.message));
@@ -199,9 +218,14 @@ pub async fn transcribe_recording(
         .build()
         .map_err(|e| KothaError::Http(e.to_string()))?;
     let audio = normalize_level(pcm16le);
+    // `buffered` keeps the order of the parts, whichever answer comes first.
+    let requests: Vec<_> = split_at_pauses(&audio, MIN_PART_BYTES, MAX_PART_BYTES)
+        .into_iter()
+        .map(|part| transcribe_part(&client, key_pool, key_pool_path, part, setup))
+        .collect();
+    let parts: Vec<FinalTranscript> = stream::iter(requests).buffered(PARTS_AT_ONCE).try_collect().await?;
     let mut whole: Option<FinalTranscript> = None;
-    for part in split_at_pauses(&audio, MIN_PART_BYTES, MAX_PART_BYTES) {
-        let next = transcribe_part(&client, key_pool, key_pool_path, part, setup).await?;
+    for next in parts {
         whole = Some(match whole.take() {
             None => next,
             Some(mut so_far) => {
@@ -220,11 +244,12 @@ pub async fn transcribe_recording(
 }
 
 /// Whether the final transcript can replace the live one. Much less text means that the final
-/// model missed something.
+/// model missed something. In a short sentence a few repeated words change the ratio a lot; in a
+/// long one, a missing third is speech that the user would have to say again.
 pub(crate) fn covers(final_text: &str, live_text: &str) -> bool {
     let letters = |t: &str| t.chars().filter(|c| c.is_alphanumeric()).count();
     let (new, old) = (letters(final_text), letters(live_text));
-    new > 0 && (old < 12 || new * 2 >= old)
+    new > 0 && (old < 12 || (new * 2 >= old && (old < 120 || new * 3 >= old * 2)))
 }
 
 /// Removes "um" and "uh" from Bangla and English. No other word is touched.
@@ -346,6 +371,46 @@ mod tests {
         assert_eq!(asked.lock().unwrap().len(), 1);
     }
 
+    #[tokio::test]
+    async fn a_busy_server_is_asked_once_more() {
+        let tries = std::sync::atomic::AtomicUsize::new(0);
+        let (port, _) = serve(move |_| match tries.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+            0 => (503, json!({"error": {"message": "overloaded"}}), 0),
+            _ => (200, says("second try"), 0),
+        })
+        .await;
+        let out = transcribe_recording(&pool(&[port]), None, &tone(500, 9000), &setup()).await.unwrap();
+        assert_eq!(out.text, "second try");
+
+        let (port, asked) = serve(|_| (503, json!({}), 0)).await;
+        assert!(transcribe_recording(&pool(&[port]), None, &tone(500, 9000), &setup()).await.is_err());
+        assert_eq!(asked.lock().unwrap().len(), 2, "no endless retries");
+    }
+
+    #[tokio::test]
+    async fn the_parts_of_a_long_recording_stay_in_order() {
+        // The first part is the longest here and gets the slowest answer.
+        let (port, seen) = serve(|r| {
+            let size = r.json["input"][0]["data"].as_str().unwrap().len();
+            let first = size > 5 * 60 * BYTES_PER_SECOND * 4 / 3;
+            (200, says(if first { "one" } else { "two" }), if first { 300 } else { 0 })
+        })
+        .await;
+        let mut pcm = tone(8 * 60_000, 9000);
+        let quiet = 330 * BYTES_PER_SECOND;
+        pcm[quiet..quiet + BYTES_PER_SECOND].fill(0);
+        let out = transcribe_recording(&pool(&[port]), None, &pcm, &setup()).await.unwrap();
+        assert_eq!(out.text, "one two");
+        assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_long_recording_gets_more_time() {
+        assert_eq!(time_limit(10 * BYTES_PER_SECOND), Duration::from_millis(8_500));
+        assert_eq!(time_limit(14 * 60 * BYTES_PER_SECOND), Duration::from_secs(60));
+        assert_eq!(time_limit(40 * 60 * BYTES_PER_SECOND), Duration::from_secs(180));
+    }
+
     #[test]
     fn quiet_speech_is_raised_and_loud_speech_is_left_alone() {
         let peak = |pcm: &[u8]| pcm.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]).unsigned_abs()).max().unwrap();
@@ -367,6 +432,9 @@ mod tests {
         assert!(!covers("Hello.", "Hello, can you send me the file before the meeting tomorrow?"));
         assert!(!covers("", "Hi"));
         assert!(covers("Yes", ""));
+        let sentence = "We should send the first cut to the client on Sunday. ";
+        assert!(covers(&sentence.repeat(3), &sentence.repeat(4)));
+        assert!(!covers(&sentence.repeat(6), &sentence.repeat(10)), "a missing third is noticed");
     }
 
     #[test]
