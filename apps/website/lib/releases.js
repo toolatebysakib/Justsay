@@ -85,6 +85,44 @@ async function askGithub(fetcher) {
   return readGithubRelease(await response.json());
 }
 
+/** The names our builds give their files. */
+const buildNames = (version) => [
+  `Justsay_${version}_x64-setup.exe`,
+  `Justsay_${version}_x64-portable.exe`,
+  `Justsay_${version}_aarch64.dmg`,
+  `Justsay_${version}_amd64.AppImage`,
+];
+
+/**
+ * The same answer without the API, whose hourly limit is shared by everyone on Cloudflare:
+ * github.com/…/releases/latest leads to the newest tag, and each expected file is then looked up.
+ */
+export async function askGithubPages(fetcher) {
+  const options = { method: "HEAD", headers: { "user-agent": "justsay-website" } };
+  const signal = AbortSignal.timeout(2 * GITHUB_TIMEOUT_MS);
+  const latest = await fetcher(`${RELEASES_PAGE}/latest`, { ...options, redirect: "manual", signal });
+  const tag = latest.headers.get("location")?.match(/\/releases\/tag\/([\w.+-]+)$/)?.[1];
+  if (!tag) throw new Error(`GitHub's page answered with ${latest.status}`);
+  const version = tag.replace(/^v/i, "");
+  const found = await Promise.all(
+    buildNames(version).map(async (name) => {
+      const url = `${RELEASES_PAGE}/download/${tag}/${name}`;
+      const file = await fetcher(url, { ...options, signal });
+      if (file.status === 404) return null;
+      const size = Number(file.headers.get("content-length"));
+      if (!file.ok || !size) throw new Error(`${name}: ${file.status}`);
+      return { name, size, url, modified: file.headers.get("last-modified") };
+    }),
+  );
+  const assets = found.filter(Boolean);
+  const files = pickFiles(assets.map(({ name, size, url }) => ({ name, size, url })));
+  // Other names or files still on their way: the caller falls back to an earlier answer.
+  if (!files.windows) throw new Error(`No Windows file found for ${tag}`);
+  const modified = new Date(assets[0].modified ?? NaN);
+  const publishedAt = Number.isNaN(modified.getTime()) ? null : modified.toISOString();
+  return { source: "github", version, publishedAt, files };
+}
+
 export async function readR2Copy(bucket) {
   try {
     const manifest = await (await bucket?.get(MANIFEST_KEY))?.json();
@@ -110,7 +148,10 @@ export async function latestRelease({ bucket, cache, fetcher = fetch, waitUntil,
     let release = null;
     let failed = false;
     try {
-      release = await askGithub(fetcher);
+      release = await askGithub(fetcher).catch((error) => {
+        console.warn("GitHub's API did not answer", String(error));
+        return askGithubPages(fetcher);
+      });
     } catch (error) {
       failed = true;
       console.warn("GitHub lookup failed", String(error));
