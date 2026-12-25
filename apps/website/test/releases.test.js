@@ -88,7 +88,8 @@ test("keeps the last answer while GitHub is unavailable", async () => {
     assert.equal((await latestRelease(options)).version, "2.5.0");
     await settle();
   }
-  assert.equal(state.asked, 3);
+  // One good answer, then two failures that each try the API and the normal page.
+  assert.equal(state.asked, 5);
 });
 
 test("a withdrawn release is not offered any more", async () => {
@@ -104,10 +105,11 @@ test("falls back to the copy in R2, and before that exists to 2.4.0", async () =
   for (const answer of [404, 403, new Error("offline"), { ...RELEASE, assets: [] }]) {
     const { options, objects, state } = setup([answer]);
     assert.equal((await latestRelease(options)).version, "2.4.0");
+    const asked = state.asked;
     objects["latest.json"] = { version: "2.5.0", files: { windows: { key: "v2.5.0/a.exe", name: "a.exe" } } };
     const copy = await latestRelease(options);
     assert.deepEqual([copy.version, copy.source], ["2.5.0", "r2"]);
-    assert.equal(state.asked, 1, "GitHub is not asked again at once");
+    assert.equal(state.asked, asked, "GitHub is not asked again at once");
   }
 });
 
@@ -139,4 +141,31 @@ test("writes sizes and dates for people", () => {
   assert.equal(formatSize(4043864), "4.0 MB");
   assert.equal(formatDate("2026-12-26T20:00:00Z"), "27 December 2026");
   assert.equal(formatDate(null), "");
+});
+
+test("finds the newest version without the API", async () => {
+  const { askGithubPages } = await import("../lib/releases.js");
+  const seen = [];
+  const fetcher = async (url) => {
+    seen.push(url);
+    if (url.endsWith("/latest")) {
+      return new Response(null, { status: 302, headers: { location: `https://github.com/${"toolatebysakib/Justsay"}/releases/tag/v2.6.0` } });
+    }
+    if (url.endsWith(".dmg") || url.endsWith(".AppImage")) return new Response(null, { status: 404 });
+    return new Response(null, { headers: { "content-length": "123", "last-modified": "Fri, 25 Dec 2026 03:33:00 GMT" } });
+  };
+  const release = await askGithubPages(fetcher);
+  assert.equal(release.version, "2.6.0");
+  assert.deepEqual(Object.keys(release.files).sort(), ["portable", "windows"]);
+  assert.equal(release.files.windows.url, "https://github.com/toolatebysakib/Justsay/releases/download/v2.6.0/Justsay_2.6.0_x64-setup.exe");
+  assert.equal(release.publishedAt, "2026-12-25T03:33:00.000Z");
+});
+
+test("an unfinished release without a Windows file is not offered", async () => {
+  const { askGithubPages } = await import("../lib/releases.js");
+  const fetcher = async (url) =>
+    url.endsWith("/latest")
+      ? new Response(null, { status: 302, headers: { location: "https://github.com/toolatebysakib/Justsay/releases/tag/v2.6.0" } })
+      : new Response(null, { status: 404 });
+  await assert.rejects(askGithubPages(fetcher));
 });
