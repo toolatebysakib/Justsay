@@ -3,7 +3,7 @@ use cpal::{SampleFormat, StreamConfig, StreamError};
 use kotha_core::{compute_pcm_levels, TARGET_CHUNK_SAMPLES, TARGET_SAMPLE_RATE_HZ};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -312,10 +312,117 @@ fn i16_slice_to_le_bytes(samples: &[i16]) -> Vec<u8> {
     out
 }
 
+/// Notices a microphone that delivers no sound at all, so the user hears about it while still
+/// speaking. Once anything was heard it stays quiet: some noise filters send pure silence between
+/// sentences.
+#[derive(Default)]
+pub struct SilenceWatch {
+    silent_samples: usize,
+    heard: bool,
+    warned: bool,
+}
+
+impl SilenceWatch {
+    const WARN_AFTER_SAMPLES: usize = TARGET_SAMPLE_RATE_HZ as usize * 5 / 2;
+
+    /// `Some(true)` when the warning should appear and `Some(false)` when it should go away again.
+    pub fn feed(&mut self, pcm16le: &[u8]) -> Option<bool> {
+        if self.heard {
+            return None;
+        }
+        if level_dbfs(pcm16le) >= SILENT_MICROPHONE_DBFS {
+            self.heard = true;
+            return self.warned.then_some(false);
+        }
+        self.silent_samples += pcm16le.len() / 2;
+        if !self.warned && self.silent_samples >= Self::WARN_AFTER_SAMPLES {
+            self.warned = true;
+            return Some(true);
+        }
+        None
+    }
+}
+
+/// Below this level the recording holds no sound at all, not even room noise: the microphone is
+/// muted, or Windows does not let the app use it.
+pub const SILENT_MICROPHONE_DBFS: f32 = -80.0;
+
+pub fn level_dbfs(pcm16le: &[u8]) -> f32 {
+    let count = (pcm16le.len() / 2).max(1) as f64;
+    let sum: f64 = pcm16le
+        .chunks_exact(2)
+        .map(|b| (i16::from_le_bytes([b[0], b[1]]) as f64 / 32_768.0).powi(2))
+        .sum();
+    (10.0 * (sum / count).max(1e-12).log10()) as f32
+}
+
+/// The microphone that is really in use.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsedMicrophone {
+    pub name: String,
+    /// The chosen microphone is missing or does not work, so the default one took over.
+    pub replaced: bool,
+}
+
 pub struct AudioCapture {
     stop_flag: Arc<AtomicBool>,
     stop_tx: Option<mpsc::Sender<Duration>>,
     worker: Option<JoinHandle<()>>,
+    used: UsedMicrophone,
+}
+
+/// The chosen microphone first, then the default one of the system.
+fn candidates(preferred: Option<&str>) -> Vec<(cpal::Device, bool)> {
+    let host = cpal::default_host();
+    let default = host.default_input_device();
+    let Some(wanted) = preferred.map(str::trim).filter(|s| !s.is_empty()) else {
+        return default.map(|d| (d, false)).into_iter().collect();
+    };
+    // Listing all devices can take a good part of a second, and the first words are lost meanwhile.
+    if let Some(device) = default.as_ref().filter(|d| d.name().ok().as_deref() == Some(wanted)) {
+        return vec![(device.clone(), false)];
+    }
+    let chosen = host
+        .input_devices()
+        .ok()
+        .and_then(|mut all| all.find(|d| d.name().ok().as_deref() == Some(wanted)));
+    chosen
+        .map(|d| (d, false))
+        .into_iter()
+        .chain(default.map(|d| (d, true)))
+        .collect()
+}
+
+fn build_stream<T, F1, F2, E>(
+    device: &cpal::Device,
+    config: &StreamConfig,
+    pipeline: Arc<Mutex<CapturePipeline<F1, F2>>>,
+    stop_flag: Arc<AtomicBool>,
+    on_error: E,
+    to_f32: fn(T) -> f32,
+) -> Result<cpal::Stream, cpal::BuildStreamError>
+where
+    T: cpal::SizedSample + Send + 'static,
+    F1: FnMut(&[u8]) + Send + 'static,
+    F2: FnMut(AudioLevelsPayload) + Send + 'static,
+    E: FnMut(StreamError) + Send + 'static,
+{
+    let mut floats = Vec::new();
+    device.build_input_stream(
+        config,
+        move |data: &[T], _| {
+            if stop_flag.load(Ordering::Relaxed) {
+                return;
+            }
+            floats.clear();
+            floats.extend(data.iter().map(|&s| to_f32(s)));
+            if let Ok(mut guard) = pipeline.lock() {
+                guard.process_interleaved_f32(&floats);
+            }
+        },
+        on_error,
+        None,
+    )
 }
 
 impl AudioCapture {
@@ -331,7 +438,7 @@ impl AudioCapture {
         F2: FnMut(AudioLevelsPayload) + Send + 'static,
         F3: FnOnce() + Send + 'static,
     {
-        let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
+        let (ready_tx, ready_rx) = mpsc::channel::<Result<UsedMicrophone, String>>();
         let (stop_tx, stop_rx) = mpsc::channel::<Duration>();
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_flag_worker = stop_flag.clone();
@@ -339,182 +446,85 @@ impl AudioCapture {
         let worker = std::thread::Builder::new()
             .name("kotha-mic-capture".into())
             .spawn(move || {
-                let host = cpal::default_host();
-                let device = match preferred_device
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    Some(wanted) => host
-                        .input_devices()
-                        .ok()
-                        .and_then(|mut devs| {
-                            devs.find(|d| d.name().ok().as_deref() == Some(wanted))
-                        })
-                        .or_else(|| host.default_input_device()),
-                    None => host.default_input_device(),
-                };
+                // Shared, because a second microphone may have to take over from the first.
+                let on_pcm_chunk = Arc::new(Mutex::new(on_pcm_chunk));
+                let on_levels = Arc::new(Mutex::new(on_levels));
+                let on_device_lost = Arc::new(Mutex::new(Some(on_device_lost)));
 
-                let Some(device) = device else {
-                    let _ = ready_tx.send(Err(
-                        "No microphone found".to_string(),
-                    ));
-                    return;
-                };
-
-                let supported = match device.default_input_config() {
-                    Ok(cfg) => cfg,
-                    Err(e) => {
+                let open = |device: &cpal::Device| {
+                    let supported = device.default_input_config().map_err(|e| {
                         tracing::warn!("Failed to read default microphone configuration: {e}");
-                        let _ = ready_tx.send(Err("Microphone is not available".to_string()));
-                        return;
-                    }
-                };
-
-                let sample_format = supported.sample_format();
-                let stream_config: StreamConfig = supported.into();
-                let src_rate = stream_config.sample_rate.0;
-                let channels = stream_config.channels as usize;
-
-                let pipeline = Arc::new(std::sync::Mutex::new(CapturePipeline::new(
-                    src_rate,
-                    channels,
-                    on_pcm_chunk,
-                    on_levels,
-                )));
-
-                let mut on_device_lost = Some(on_device_lost);
-                let err_fn = move |err| {
-                    tracing::warn!("cpal input stream error: {err}");
-                    if matches!(err, StreamError::DeviceNotAvailable) {
-                        if let Some(notify) = on_device_lost.take() {
-                            notify();
-                        }
-                    }
-                };
-
-                let stream_result = match sample_format {
-                    SampleFormat::F32 => {
-                        let p = pipeline.clone();
-                        let sf = stop_flag_worker.clone();
-                        device.build_input_stream(
-                            &stream_config,
-                            move |data: &[f32], _| {
-                                if sf.load(Ordering::Relaxed) {
-                                    return;
-                                }
-                                if let Ok(mut guard) = p.lock() {
-                                    guard.process_interleaved_f32(data);
-                                }
-                            },
-                            err_fn,
-                            None,
-                        )
-                    }
-                    SampleFormat::I16 => {
-                        let p = pipeline.clone();
-                        let sf = stop_flag_worker.clone();
-                        device.build_input_stream(
-                            &stream_config,
-                            move |data: &[i16], _| {
-                                if sf.load(Ordering::Relaxed) {
-                                    return;
-                                }
-                                let floats: Vec<f32> =
-                                    data.iter().map(|&s| s as f32 / 32768.0).collect();
-                                if let Ok(mut guard) = p.lock() {
-                                    guard.process_interleaved_f32(&floats);
-                                }
-                            },
-                            err_fn,
-                            None,
-                        )
-                    }
-                    SampleFormat::U16 => {
-                        let p = pipeline.clone();
-                        let sf = stop_flag_worker.clone();
-                        device.build_input_stream(
-                            &stream_config,
-                            move |data: &[u16], _| {
-                                if sf.load(Ordering::Relaxed) {
-                                    return;
-                                }
-                                let floats: Vec<f32> = data
-                                    .iter()
-                                    .map(|&s| (s as f32 - 32768.0) / 32768.0)
-                                    .collect();
-                                if let Ok(mut guard) = p.lock() {
-                                    guard.process_interleaved_f32(&floats);
-                                }
-                            },
-                            err_fn,
-                            None,
-                        )
-                    }
-                    SampleFormat::I32 => {
-                        let p = pipeline.clone();
-                        let sf = stop_flag_worker.clone();
-                        device.build_input_stream(
-                            &stream_config,
-                            move |data: &[i32], _| {
-                                if sf.load(Ordering::Relaxed) {
-                                    return;
-                                }
-                                let floats: Vec<f32> = data
-                                    .iter()
-                                    .map(|&s| (s as f64 / i32::MAX as f64) as f32)
-                                    .collect();
-                                if let Ok(mut guard) = p.lock() {
-                                    guard.process_interleaved_f32(&floats);
-                                }
-                            },
-                            err_fn,
-                            None,
-                        )
-                    }
-                    SampleFormat::F64 => {
-                        let p = pipeline.clone();
-                        let sf = stop_flag_worker.clone();
-                        device.build_input_stream(
-                            &stream_config,
-                            move |data: &[f64], _| {
-                                if sf.load(Ordering::Relaxed) {
-                                    return;
-                                }
-                                let floats: Vec<f32> = data.iter().map(|&s| s as f32).collect();
-                                if let Ok(mut guard) = p.lock() {
-                                    guard.process_interleaved_f32(&floats);
-                                }
-                            },
-                            err_fn,
-                            None,
-                        )
-                    }
-                    other => {
-                        let _ = ready_tx.send(Err(format!(
-                            "Unsupported microphone sample format: {other}"
-                        )));
-                        return;
-                    }
-                };
-
-                let stream = match stream_result {
-                    Ok(s) => s,
-                    Err(e) => {
-                        tracing::warn!("Unable to open microphone input stream: {e}");
-                        let _ = ready_tx.send(Err("Microphone is blocked or in use".to_string()));
-                        return;
-                    }
-                };
-
-                if let Err(e) = stream.play() {
-                    let _ = ready_tx.send(Err(format!(
-                        "Unable to start microphone playback stream: {e}"
+                        "Microphone is not available".to_string()
+                    })?;
+                    let format = supported.sample_format();
+                    let config: StreamConfig = supported.into();
+                    let (chunk, levels) = (on_pcm_chunk.clone(), on_levels.clone());
+                    let pipeline = Arc::new(Mutex::new(CapturePipeline::new(
+                        config.sample_rate.0,
+                        config.channels as usize,
+                        move |pcm: &[u8]| {
+                            if let Ok(mut f) = chunk.lock() {
+                                f(pcm);
+                            }
+                        },
+                        move |payload: AudioLevelsPayload| {
+                            if let Ok(mut f) = levels.lock() {
+                                f(payload);
+                            }
+                        },
                     )));
-                    return;
-                }
+                    let lost = on_device_lost.clone();
+                    let on_error = move |err: StreamError| {
+                        tracing::warn!("cpal input stream error: {err}");
+                        if matches!(err, StreamError::DeviceNotAvailable) {
+                            if let Some(notify) = lost.lock().ok().and_then(|mut f| f.take()) {
+                                notify();
+                            }
+                        }
+                    };
+                    let (p, f) = (pipeline.clone(), stop_flag_worker.clone());
+                    let stream = match format {
+                        SampleFormat::F32 => build_stream(device, &config, p, f, on_error, |s: f32| s),
+                        SampleFormat::I16 => {
+                            build_stream(device, &config, p, f, on_error, |s: i16| s as f32 / 32_768.0)
+                        }
+                        SampleFormat::U16 => build_stream(device, &config, p, f, on_error, |s: u16| {
+                            (s as f32 - 32_768.0) / 32_768.0
+                        }),
+                        SampleFormat::I32 => build_stream(device, &config, p, f, on_error, |s: i32| {
+                            (s as f64 / i32::MAX as f64) as f32
+                        }),
+                        SampleFormat::F64 => build_stream(device, &config, p, f, on_error, |s: f64| s as f32),
+                        other => return Err(format!("Unsupported microphone sample format: {other}")),
+                    }
+                    .map_err(|e| {
+                        tracing::warn!("Unable to open microphone input stream: {e}");
+                        "Microphone is blocked or in use".to_string()
+                    })?;
+                    stream.play().map_err(|e| {
+                        tracing::warn!("Unable to start the microphone stream: {e}");
+                        "Microphone is blocked or in use".to_string()
+                    })?;
+                    Ok((stream, pipeline))
+                };
 
-                let _ = ready_tx.send(Ok(()));
+                let mut problem = "No microphone found".to_string();
+                let mut opened = None;
+                for (device, replaced) in candidates(preferred_device.as_deref()) {
+                    match open(&device) {
+                        Ok(parts) => {
+                            let name = device.name().unwrap_or_default();
+                            opened = Some((parts, UsedMicrophone { name, replaced }));
+                            break;
+                        }
+                        Err(e) => problem = e,
+                    }
+                }
+                let Some(((stream, pipeline), used)) = opened else {
+                    let _ = ready_tx.send(Err(problem));
+                    return;
+                };
+                let _ = ready_tx.send(Ok(used));
 
                 // Keep stream alive on this dedicated thread until stopped
                 // Dropping the sender means the same as asking to stop at once.
@@ -531,10 +541,11 @@ impl AudioCapture {
             .map_err(|e| format!("Failed to spawn microphone thread: {e}"))?;
 
         match ready_rx.recv_timeout(Duration::from_secs(4)) {
-            Ok(Ok(())) => Ok(Self {
+            Ok(Ok(used)) => Ok(Self {
                 stop_flag,
                 stop_tx: Some(stop_tx),
                 worker: Some(worker),
+                used,
             }),
             Ok(Err(err)) => {
                 let _ = worker.join();
@@ -549,6 +560,10 @@ impl AudioCapture {
                 Err("The microphone did not start".to_string())
             }
         }
+    }
+
+    pub fn used(&self) -> &UsedMicrophone {
+        &self.used
     }
 
     /// Stops at once.
@@ -593,6 +608,22 @@ mod tests {
 
     fn rms(x: &[f32]) -> f32 {
         (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).sqrt()
+    }
+
+    #[test]
+    fn a_dead_microphone_is_noticed_and_a_pause_is_not() {
+        let chunk = |level: i16| (0..1600).flat_map(|_| level.to_le_bytes()).collect::<Vec<u8>>();
+        let mut watch = SilenceWatch::default();
+        let told: Vec<_> = (0..40).filter_map(|_| watch.feed(&chunk(0))).collect();
+        assert_eq!(told, vec![true], "one warning, not one per chunk");
+        assert_eq!(watch.feed(&chunk(200)), Some(false), "gone as soon as there is sound");
+        assert!((0..40).all(|_| watch.feed(&chunk(0)).is_none()));
+
+        let mut watch = SilenceWatch::default();
+        assert!(watch.feed(&chunk(200)).is_none());
+        assert!((0..40).all(|_| watch.feed(&chunk(0)).is_none()), "a filtered pause");
+        assert!((level_dbfs(&chunk(i16::MIN)) - 0.0).abs() < 0.01);
+        assert!(level_dbfs(&[]) < SILENT_MICROPHONE_DBFS);
     }
 
     #[test]

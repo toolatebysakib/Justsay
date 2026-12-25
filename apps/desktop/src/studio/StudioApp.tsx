@@ -4,12 +4,14 @@ import {
   AudioWaveform,
   BookOpenText,
   CheckCircle2,
+  Download,
   KeyRound,
   LayoutGrid,
   Monitor,
   Moon,
   Settings2,
   Sun,
+  X,
 } from 'lucide-react';
 import { applyDocumentTheme } from '../lib/format';
 import { createIdleHud, DEFAULT_APP_CONFIG } from '../lib/mockPreview';
@@ -21,7 +23,9 @@ import {
   onHudState,
   onHydrogenUpdated,
   onKeysUpdated,
+  onUpdateInfo,
   onVaultUpdated,
+  openExternalUrl,
   saveConfig,
 } from '../lib/tauri';
 import type {
@@ -33,6 +37,7 @@ import type {
   HydrogenStatusSnapshot,
   MicrophoneDevice,
   StudioTab,
+  UpdateInfo,
   VaultEntry,
 } from '../lib/types';
 import { DictionaryTab } from './tabs/DictionaryTab';
@@ -76,6 +81,8 @@ export function StudioApp() {
   const [, setHydrogenStatus] = useState<HydrogenStatusSnapshot | null>(null);
   const [microphones, setMicrophones] = useState<MicrophoneDevice[]>([]);
   const [avgRttMs, setAvgRttMs] = useState<number | null>(null);
+  const [update, setUpdate] = useState<UpdateInfo | null>(null);
+  const [hiddenVersion, setHiddenVersion] = useState<string | null>(null);
   const [toast, setToast] = useState<ToastState>(null);
   const toastTimerRef = useRef<number | null>(null);
 
@@ -96,6 +103,7 @@ export function StudioApp() {
     setHud(snap.hud);
     setMicrophones(snap.microphones);
     setAvgRttMs(snap.avgRttMs);
+    if (snap.update) setUpdate(snap.update);
     if (snap.hydrogenStatus) {
       setHydrogenStatus(snap.hydrogenStatus);
     }
@@ -167,14 +175,19 @@ export function StudioApp() {
         if (mounted && hs) setHydrogenStatus(hs);
       });
 
+      const uUpdate = await onUpdateInfo((info) => {
+        if (mounted) setUpdate(info);
+      });
+
       if (!mounted) {
+        uUpdate();
         uHud();
         uVault();
         uKeys();
         uConfig();
         uHydrogen();
       } else {
-        unlisteners.push(uHud, uVault, uKeys, uConfig, uHydrogen);
+        unlisteners.push(uUpdate, uHud, uVault, uKeys, uConfig, uHydrogen);
       }
     })();
 
@@ -303,6 +316,39 @@ export function StudioApp() {
 
       {/* Main Content */}
       <main className="studio-main">
+        {update?.newer && update.latest !== hiddenVersion && (
+          <div className="studio-container notice-slot">
+            <div className="info-banner" role="status">
+              <div>
+                <div className="info-banner-title">Version {update.latest} is out</div>
+                <div className="info-banner-body">
+                  You have {update.current}. Download the installer and open it. Your settings, keys and
+                  recordings stay.
+                </div>
+              </div>
+              <div className="notice-actions">
+                <button
+                  type="button"
+                  className="btn btn-sm btn-primary"
+                  onClick={() =>
+                    void openExternalUrl(update.page).catch((err) => showToast(String(err), 'error'))
+                  }
+                >
+                  <Download size={13} />
+                  Download page
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-ghost"
+                  aria-label="Hide this notice"
+                  onClick={() => setHiddenVersion(update.latest)}
+                >
+                  <X size={14} />
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
         {activeTab === 'overview' && (
           <OverviewTab
             config={config}
@@ -310,6 +356,7 @@ export function StudioApp() {
             vault={vault}
             hud={hud}
             avgRttMs={avgRttMs}
+            onVaultChange={setVault}
             onUpdateConfig={handleUpdateConfig}
             onToast={showToast}
           />
@@ -343,6 +390,8 @@ export function StudioApp() {
           <SettingsTab
             config={config}
             microphones={microphones}
+            update={update}
+            onUpdateInfo={setUpdate}
             onMicrophonesChange={setMicrophones}
             onUpdateConfig={handleUpdateConfig}
             onToast={showToast}

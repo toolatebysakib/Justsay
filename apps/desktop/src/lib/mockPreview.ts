@@ -10,10 +10,12 @@ import type {
   HydrogenSyncOutcome,
   KeyTestResult,
   MicrophoneDevice,
+  MicTestLevel,
   PasteProfile,
   PortableConfigBundle,
   RotationStrategy,
   SimulateHudParams,
+  UpdateInfo,
   VaultComparison,
   VaultEntry,
 } from './types';
@@ -97,6 +99,7 @@ export const DEFAULT_APP_CONFIG: AppConfig = {
   liveGlass: true,
   pillMotion: 'auto',
   translateModel: '',
+  checkForUpdates: true,
   vadMode: 'auto',
   languageCodes: [],
   customVocabulary: [
@@ -1068,6 +1071,43 @@ class BrowserPreviewController {
     this.wavCache.delete(id);
     this.persistAndEmit('vault', this.state.vault);
     return this.state.vault.length !== before;
+  }
+
+  private micTestTimer = 0;
+  private micTestListeners = new Set<(level: MicTestLevel) => void>();
+
+  async startMicTest(device: string | null): Promise<string> {
+    this.stopMicTest();
+    const started = Date.now();
+    this.micTestTimer = window.setInterval(() => {
+      const t = (Date.now() - started) / 1000;
+      if (t > 12) return this.stopMicTest();
+      const dbfs = -58 + 34 * Math.abs(Math.sin(t * 2.4)) * Math.min(1, t);
+      this.micTestListeners.forEach((cb) => cb({ dbfs, running: true }));
+    }, 100);
+    return device ?? 'Sample microphone';
+  }
+
+  stopMicTest(): void {
+    window.clearInterval(this.micTestTimer);
+    this.micTestListeners.forEach((cb) => cb({ dbfs: -120, running: false }));
+  }
+
+  onMicTest(cb: (level: MicTestLevel) => void): () => void {
+    this.micTestListeners.add(cb);
+    return () => this.micTestListeners.delete(cb);
+  }
+
+  /** `?update` in the address shows the notice. */
+  async checkForUpdates(): Promise<UpdateInfo> {
+    const newer = new URLSearchParams(window.location.search).has('update');
+    return {
+      current: __APP_VERSION__,
+      latest: newer ? '9.9.9' : __APP_VERSION__,
+      newer,
+      publishedAt: new Date().toISOString(),
+      page: 'https://justsay.sakibulhasan.bd/#download',
+    };
   }
 
   exportPortableConfig(): PortableConfigBundle {

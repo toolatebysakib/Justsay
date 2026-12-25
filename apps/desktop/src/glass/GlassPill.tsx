@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { AlertCircle, Check, ClipboardCheck, KeyRound, Languages, MicOff, WifiOff } from 'lucide-react';
+import { AlertCircle, Check, ClipboardCheck, KeyRound, Languages, Mic, MicOff, WifiOff } from 'lucide-react';
 import { WaveformCanvas } from '../components/WaveformCanvas';
 import type { AudioLevelsPayload, HudState, HudStyle, PillSize } from '../lib/types';
 import { brightness, nextDelay, type BackdropSource, type Rect } from './backdrop';
@@ -62,6 +62,22 @@ function useCalmMotion(motion: PillMotion): boolean {
   return motion === 'calm' || (motion === 'auto' && reduced);
 }
 
+/** How long "Using another microphone" stays before the voice bars return. */
+const NOTICE_MS = 2600;
+
+function useNotice(hud: HudState, listening: boolean): string | null {
+  const replaced = listening && hud.message === 'MIC_REPLACED';
+  const [fresh, setFresh] = useState(true);
+  useEffect(() => {
+    setFresh(true);
+    if (!replaced) return;
+    const timer = window.setTimeout(() => setFresh(false), NOTICE_MS);
+    return () => window.clearTimeout(timer);
+  }, [replaced, hud.startedAtMs]);
+  if (listening && hud.micSilent) return 'No sound. Is the mic muted?';
+  return replaced && fresh ? 'Using another microphone' : null;
+}
+
 function ErrorIcon({ message }: { message: string }) {
   const props = { size: 14, strokeWidth: 2.3 };
   if (/\bkey\b/i.test(message)) return <KeyRound {...props} />;
@@ -88,8 +104,10 @@ export function GlassPill({ hud, levels, size, style, motion, source, onClick, o
   const thinking = status === 'processing' || status === 'connecting';
   const message = status === 'error' || status === 'copied_fallback';
   const translating = hud.message === 'TRANSLATE' && (listening || thinking);
+  // Something the user should know while still speaking. It takes the place of the voice bars.
+  const notice = useNotice(hud, listening);
   // The other voice patterns are drawn in light colors.
-  const darkOnly = listening && style !== 'liquid_minimal';
+  const darkOnly = listening && !notice && style !== 'liquid_minimal';
   const accent =
     status === 'error'
       ? 'error'
@@ -97,16 +115,18 @@ export function GlassPill({ hud, levels, size, style, motion, source, onClick, o
         ? 'done'
         : status === 'recovering'
           ? 'warning'
-          : translating
-            ? 'translate'
-            : 'none';
+          : notice
+            ? 'warning'
+            : translating
+              ? 'translate'
+              : 'none';
 
   // The drawing loop reads the latest values from here instead of being restarted for each.
   const now = useRef({ listening, thinking, message, translating, accent, calm, darkOnly, rms: 0, idle: true });
   now.current = {
     listening,
     thinking,
-    message,
+    message: message || notice !== null,
     translating,
     accent,
     calm,
@@ -350,7 +370,7 @@ export function GlassPill({ hud, levels, size, style, motion, source, onClick, o
     lookAgainRef.current();
     const pill = pillRef.current?.getBoundingClientRect();
     if (pill) onRect?.({ x: pill.left, y: pill.top, width: pill.width, height: pill.height });
-  }, [status, hud.message, size, style, translating, calm, onRect]);
+  }, [status, hud.message, notice, size, style, translating, calm, onRect]);
 
   useEffect(() => {
     if (listening) wakeRef.current();
@@ -360,7 +380,9 @@ export function GlassPill({ hud, levels, size, style, motion, source, onClick, o
   const label = message
     ? text
     : listening
-      ? 'Stop dictation'
+      ? notice
+        ? `${notice}. Stop dictation`
+        : 'Stop dictation'
       : thinking
         ? 'Writing your words'
         : 'Start hands-free dictation';
@@ -380,14 +402,21 @@ export function GlassPill({ hud, levels, size, style, motion, source, onClick, o
       <button
         ref={pillRef}
         type="button"
-        className={`glass-pill state-${status} size-${size}`}
+        className={`glass-pill state-${status} size-${size} ${notice ? 'has-notice' : ''}`}
         onClick={onClick}
         aria-label={label}
         title={message ? undefined : label}
       >
-        <span className="glass-content" key={listening ? 'listening' : thinking ? 'thinking' : status}>
+        <span className="glass-content" key={notice ?? (listening ? 'listening' : thinking ? 'thinking' : status)}>
           {status === 'idle' && <span className="glass-idle" />}
+          {notice && (
+            <span className="glass-message is-warning" role="status">
+              {hud.micSilent ? <MicOff size={14} strokeWidth={2.3} /> : <Mic size={14} strokeWidth={2.3} />}
+              <span>{notice}</span>
+            </span>
+          )}
           {listening &&
+            !notice &&
             (style === 'liquid_minimal' ? (
               <VoiceBars bars={levels.bars} rms={levels.rms} width={wave[0]} height={wave[1]} />
             ) : (

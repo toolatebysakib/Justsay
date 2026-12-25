@@ -140,13 +140,13 @@ pub fn select_paste_profile(
     let title_clean = window_title.trim();
     if !title_clean.is_empty() {
         let by_title = config.match_paste_profile(title_clean);
-        if by_title.id != "default" {
+        // A title says little about the program: a video project called "Terminal" is not a
+        // terminal, and Ctrl+Shift+V does something else there.
+        if by_title.id != "default" && (proc_clean.is_empty() || !by_title.use_shift_paste) {
             return by_title;
         }
     }
-
-    let combined = format!("{proc_clean} {title_clean}");
-    config.match_paste_profile(combined.trim())
+    config.match_paste_profile("")
 }
 
 /// Normalize CRLF/CR into LF and produce clean typing steps respecting `shift_enter_newlines`.
@@ -258,12 +258,12 @@ pub fn apply_live_text_delta(
 }
 
 /// Whether text may be pasted into the window that is in front now. Transcribing takes a moment, and
-/// the user may have opened another chat or program meanwhile. Unknown windows are allowed, because
-/// only Windows reports them.
+/// the user may have opened another chat or program meanwhile. With no window in front the paste
+/// would go nowhere. macOS and Linux do not report windows, so nothing is expected there.
 fn is_expected_window(current: Option<isize>, expected: &[isize]) -> bool {
     match current {
         Some(hwnd) if !expected.is_empty() => expected.contains(&hwnd),
-        _ => true,
+        _ => expected.is_empty(),
     }
 }
 
@@ -308,7 +308,16 @@ pub fn inject_text(
         };
     }
 
-    let current_app = detect_foreground_app().filter(|a| !is_self_overlay_app(a));
+    let front = || detect_foreground_app().filter(|a| !is_self_overlay_app(a));
+    let mut current_app = front();
+    // While Windows switches between two windows, neither is in front for a moment.
+    for _ in 0..5 {
+        if current_app.is_some() || expected_windows.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(60));
+        current_app = front();
+    }
     let current_hwnd = current_app.as_ref().and_then(|a| a.hwnd);
     if !is_expected_window(current_hwnd, expected_windows) {
         let target = fallback_app.map(|a| a.display_name.clone());
@@ -500,8 +509,12 @@ fn restore_clipboard_snapshot(cb: &mut Clipboard, snap: ClipboardSnapshot) {
     }
 }
 
+/// A busy program reads the clipboard late. If the old content is back by then, that is what it
+/// pastes, so the wait is never shorter than this.
+const MIN_RESTORE_DELAY_MS: u64 = 900;
+
 fn spawn_delayed_clipboard_restore(id: u64, delay_ms: u64) {
-    let wait_ms = delay_ms.max(120);
+    let wait_ms = delay_ms.max(MIN_RESTORE_DELAY_MS);
     std::thread::Builder::new()
         .name("kotha-clipboard-restore".into())
         .spawn(move || {
@@ -1501,6 +1514,11 @@ mod tests {
         let vscode = select_paste_profile(&cfg, "Code.exe", "main.rs - Visual Studio Code");
         assert_eq!(vscode.id, "vscode");
         assert!(!vscode.use_shift_paste);
+
+        let video = select_paste_profile(&cfg, "Adobe Premiere Pro.exe", "Airport terminal.prproj");
+        assert_eq!(video.id, "default");
+        assert!(!video.use_shift_paste);
+        assert!(select_paste_profile(&cfg, "", "Terminal").use_shift_paste, "only the title is known");
     }
 
     #[test]
@@ -1544,7 +1562,8 @@ mod tests {
         assert!(is_expected_window(Some(9), &[7, 9]));
         assert!(!is_expected_window(Some(8), &[7, 9]));
         assert!(is_expected_window(Some(8), &[]), "nothing known to compare with");
-        assert!(is_expected_window(None, &[7]));
+        assert!(!is_expected_window(None, &[7]), "nothing is in front to paste into");
+        assert!(is_expected_window(None, &[]));
     }
 
     #[cfg(windows)]

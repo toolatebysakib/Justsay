@@ -17,7 +17,9 @@ import {
   Volume2,
 } from 'lucide-react';
 import { HudDesignPicker } from '../../components/HudDesignPicker';
+import { MicTest } from '../../components/MicTest';
 import {
+  checkForUpdatesNow,
   exportPortableConfig,
   getVaultFolderPath,
   importPortableConfig,
@@ -33,12 +35,15 @@ import type {
   MicrophoneDevice,
   PillPosition,
   PillSize,
+  UpdateInfo,
   VadMode,
 } from '../../lib/types';
 
 interface SettingsTabProps {
   config: AppConfig;
   microphones: MicrophoneDevice[];
+  update: UpdateInfo | null;
+  onUpdateInfo: (info: UpdateInfo) => void;
   onMicrophonesChange: (mics: MicrophoneDevice[]) => void;
   onUpdateConfig: (next: AppConfig) => Promise<boolean>;
   onToast: (msg: string, kind?: 'info' | 'error') => void;
@@ -237,6 +242,8 @@ function TranslateModelField({
 export function SettingsTab({
   config,
   microphones,
+  update,
+  onUpdateInfo,
   onMicrophonesChange,
   onUpdateConfig,
   onToast,
@@ -246,6 +253,7 @@ export function SettingsTab({
   >(null);
   const [livePreviewTokens, setLivePreviewTokens] = useState<string>('');
   const [refreshingMics, setRefreshingMics] = useState(false);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [devOpen, setDevOpen] = useState(false);
   const [editingVaultDir, setEditingVaultDir] = useState(false);
   const [vaultDirDraft, setVaultDirDraft] = useState(config.vaultDir ?? '');
@@ -258,6 +266,26 @@ export function SettingsTab({
       })
       .catch(() => undefined);
   }, [config.vaultDir]);
+
+  // A microphone may have been plugged in since the app started.
+  useEffect(() => {
+    void listMicrophones().then(onMicrophonesChange).catch(() => undefined);
+  }, [onMicrophonesChange]);
+
+  const chosenMic = config.microphoneDevice;
+  const chosenMicMissing =
+    !!chosenMic && microphones.length > 0 && !microphones.some((m) => m.id === chosenMic);
+
+  const handleUpdateCheck = async () => {
+    setCheckingUpdate(true);
+    try {
+      onUpdateInfo(await checkForUpdatesNow());
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
 
   const saveVaultDir = async (next: string | null) => {
     if (await onUpdateConfig({ ...config, vaultDir: next })) {
@@ -601,6 +629,7 @@ export function SettingsTab({
                 }
               >
                 <option value="">System Default</option>
+                {chosenMicMissing && <option value={chosenMic}>{chosenMic} (not connected)</option>}
                 {microphones
                   .filter((m) => m.id !== 'default')
                   .map((mic) => (
@@ -619,6 +648,10 @@ export function SettingsTab({
                 <RefreshCw size={13} className={refreshingMics ? 'spin' : ''} />
               </button>
             </div>
+            {chosenMicMissing && (
+              <p className="setting-hint">Until it is back, the system default is used.</p>
+            )}
+            <MicTest device={chosenMic} onError={(message) => onToast(message, 'error')} />
           </div>
 
           <div className="field">
@@ -654,8 +687,8 @@ export function SettingsTab({
           <div>
             <div className="switch-label">Check the whole recording before pasting</div>
             <p className="setting-hint">
-              The live text is a preview. A second, more careful model writes the final text. Google
-              lists 300 free requests a day for it; after that the live text is used.
+              The live text is a preview. A second, more careful model writes the final text. When your
+              keys reach Google's limit for it, the live text is used until the limit resets.
             </p>
           </div>
           <button
@@ -1041,6 +1074,60 @@ export function SettingsTab({
               onChange={(e) => void handleImportPortableFile(e)}
             />
           </div>
+        </div>
+      </section>
+
+      <section className="card card-compact">
+        <div className="switch-row">
+          <div>
+            <div className="switch-label">Tell me about new versions</div>
+            <p className="setting-hint">
+              Asks GitHub twice a day. You download and install a new version yourself.
+            </p>
+          </div>
+          <button
+            type="button"
+            className={`switch ${config.checkForUpdates !== false ? 'on' : ''}`}
+            role="switch"
+            aria-checked={config.checkForUpdates !== false}
+            aria-label="Tell me about new versions"
+            onClick={() =>
+              void onUpdateConfig({ ...config, checkForUpdates: config.checkForUpdates === false })
+            }
+          >
+            <span className="switch-thumb" />
+          </button>
+        </div>
+        <div className="switch-row" style={{ marginBottom: 0 }}>
+          <span className="switch-label" role="status">
+            {update?.newer
+              ? `Version ${update.latest} is ready to download`
+              : update
+                ? `You have the newest version (${update.current})`
+                : `This is version ${__APP_VERSION__}`}
+          </span>
+          {update?.newer ? (
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              onClick={() =>
+                void openExternalUrl(update.page).catch((err) => onToast(String(err), 'error'))
+              }
+            >
+              <ExternalLink size={13} />
+              Download page
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={checkingUpdate}
+              onClick={() => void handleUpdateCheck()}
+            >
+              <RefreshCw size={13} className={checkingUpdate ? 'spin' : ''} />
+              Check now
+            </button>
+          )}
         </div>
       </section>
 

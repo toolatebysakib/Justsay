@@ -6,17 +6,17 @@ pub mod injector;
 pub mod sound_fx;
 pub mod window_ctrl;
 
-use audio_capture::{AudioCapture, AudioDeviceInfo, AudioLevelsPayload};
+use audio_capture::{level_dbfs, AudioCapture, AudioDeviceInfo, AudioLevelsPayload, SilenceWatch, SILENT_MICROPHONE_DBFS};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
-use chrono::Utc;
+use chrono::{Local, Utc};
 use hotkey::{ActiveTrigger, HotkeyCommand, HotkeyController};
 use injector::{ActiveAppInfo, InsertionStatus};
 use kotha_core::{
-    default_data_dir, sync_english_vocab_with_hydrogen, test_api_key, transcribe_saved_wav,
+    check_for_update, default_data_dir, limit_resets_in, sync_english_vocab_with_hydrogen, test_api_key, transcribe_saved_wav,
     update_vault_entry_transcript, ApiKeyPool, KothaError, FailureReason, ApiKeyPublicInfo, AppConfig, AudioVault,
     HydrogenState, HydrogenStatusSnapshot, HydrogenSyncOutcome, KeyTestResult, LiveSession,
     LiveSessionEvent, LiveSessionOptions, ReplayResult, LiveTypingMode, PortableConfigBundle, RotationStrategy,
-    SessionSetupOptions, TranscriptionMode, VadMode, VaultEntry, GEMINI_TRANSCRIBE_LIVE_MODEL_ID,
+    SessionSetupOptions, TranscriptionMode, VadMode, VaultEntry, UpdateInfo, DOWNLOAD_PAGE, FINAL_MODEL, GEMINI_TRANSCRIBE_LIVE_MODEL_ID,
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -36,7 +36,10 @@ pub const EVENT_VAULT_UPDATED: &str = "kotha://vault-updated";
 pub const EVENT_KEYS_UPDATED: &str = "kotha://keys-updated";
 pub const EVENT_CONFIG_UPDATED: &str = "kotha://config-updated";
 pub const EVENT_HYDROGEN_UPDATED: &str = "kotha://hydrogen-updated";
+pub const EVENT_UPDATE_INFO: &str = "kotha://update-info";
+pub const EVENT_MIC_TEST: &str = "kotha://mic-test";
 
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const TRAY_IDLE_PNG: &[u8] = include_bytes!("../icons/tray-idle.png");
 const TRAY_LIVE_PNG: &[u8] = include_bytes!("../icons/tray-live.png");
 
@@ -90,6 +93,9 @@ pub struct HudStatePayload {
     pub is_test_pad: bool,
     pub is_voice_edit: bool,
     pub session_recovered: bool,
+    /// The microphone has not delivered any sound since the recording started.
+    #[serde(default)]
+    pub mic_silent: bool,
 }
 
 impl HudStatePayload {
@@ -112,6 +118,7 @@ impl HudStatePayload {
             is_test_pad: false,
             is_voice_edit: false,
             session_recovered: false,
+            mic_silent: false,
         }
     }
 }
@@ -124,6 +131,8 @@ pub struct KeysUpdatedPayload {
     pub keys: Vec<ApiKeyPublicInfo>,
     pub configured_count: usize,
     pub healthy_count: usize,
+    /// When the careful second pass works again, if every key has used up its limit for it.
+    pub final_pass_resets_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -160,6 +169,8 @@ pub struct AppSnapshot {
     pub data_dir: String,
     pub model_id: String,
     pub avg_rtt_ms: Option<u64>,
+    pub app_version: &'static str,
+    pub update: Option<UpdateInfo>,
 }
 
 struct ActiveDictation {
@@ -184,6 +195,7 @@ struct TrayHandles {
     mode_smart_item: CheckMenuItem<Wry>,
     mode_verbatim_item: CheckMenuItem<Wry>,
     autostart_item: CheckMenuItem<Wry>,
+    update_item: MenuItem<Wry>,
 }
 
 pub struct AppState {
@@ -203,6 +215,10 @@ pub struct AppState {
     active_dictation: Mutex<Option<ActiveDictation>>,
     session_op_lock: tokio::sync::Mutex<()>,
     tray_handles: Mutex<Option<TrayHandles>>,
+    update: Mutex<Option<UpdateInfo>>,
+    /// The microphone check in Settings. Nothing it hears is kept.
+    mic_test: Mutex<Option<AudioCapture>>,
+    mic_test_id: AtomicU64,
 }
 
 impl AppState {
@@ -275,6 +291,9 @@ impl AppState {
             active_dictation: Mutex::new(None),
             session_op_lock: tokio::sync::Mutex::new(()),
             tray_handles: Mutex::new(None),
+            update: Mutex::new(None),
+            mic_test: Mutex::new(None),
+            mic_test_id: AtomicU64::new(0),
         })
     }
 
@@ -476,7 +495,20 @@ fn build_keys_payload(pool: &mut ApiKeyPool) -> KeysUpdatedPayload {
         slots,
         configured_count,
         healthy_count,
+        final_pass_resets_at: final_pass_limit(pool)
+            .map(|left| (now + left).timestamp_millis()),
     }
+}
+
+/// How long the final model stays out of reach, if every key has used up its limit for it.
+fn final_pass_limit(pool: &ApiKeyPool) -> Option<Duration> {
+    let keys: Vec<String> = pool
+        .slots
+        .iter()
+        .filter(|s| s.enabled && !s.key.trim().is_empty())
+        .map(|s| s.key.clone())
+        .collect();
+    limit_resets_in(FINAL_MODEL, &keys)
 }
 
 fn emit_keys_updated(app: &AppHandle, state: &AppState) -> KeysUpdatedPayload {
@@ -653,10 +685,14 @@ async fn start_dictation_internal(
         }
     };
 
+    stop_mic_test_now(state).await;
+
     let live_slot = Arc::new(Mutex::new(Some(live_session)));
     let live_for_mic = live_slot.clone();
     let app_for_levels = app.clone();
     let app_for_mic_loss = app.clone();
+    let app_for_silence = app.clone();
+    let mut silence = SilenceWatch::default();
 
     let audio_capture = match AudioCapture::start(
         cfg.microphone_device.clone(),
@@ -665,6 +701,9 @@ async fn start_dictation_internal(
                 if let Some(session) = guard.as_ref() {
                     session.push_pcm16le(pcm_bytes);
                 }
+            }
+            if let Some(silent) = silence.feed(pcm_bytes) {
+                show_mic_silence(&app_for_silence, generation, silent);
             }
         },
         move |levels| {
@@ -691,6 +730,12 @@ async fn start_dictation_internal(
             return Err(mic_err);
         }
     };
+
+    // Speaking into another microphone than the chosen one should not come as a surprise.
+    let mic_notice = audio_capture.used().replaced.then(|| {
+        tracing::warn!("Chosen microphone unavailable, using '{}'", audio_capture.used().name);
+        MIC_REPLACED.to_string()
+    });
 
     sound_fx::play(sound_fx::SoundCue::Start, cfg.sound_effects_enabled);
 
@@ -721,13 +766,14 @@ async fn start_dictation_internal(
         message: if translate_mode {
             Some("TRANSLATE".to_string())
         } else {
-            None
+            mic_notice.clone()
         },
         started_at_ms: Some(started_at_ms),
         elapsed_ms: 0,
         is_test_pad,
         is_voice_edit,
         session_recovered: false,
+        mic_silent: false,
     };
 
     window_ctrl::show_overlay_without_focus(app, cfg.pill_position);
@@ -777,7 +823,7 @@ async fn start_dictation_internal(
                     hud.message = if translate_mode {
                         Some("TRANSLATE".to_string())
                     } else {
-                        reconnected.then(|| "Recovered".to_string())
+                        reconnected.then(|| "Recovered".to_string()).or_else(|| mic_notice.clone())
                     };
                 }
                 LiveSessionEvent::InterimTranscript {
@@ -786,6 +832,7 @@ async fn start_dictation_internal(
                 } => {
                     hud.status = HudStatus::Listening;
                     hud.interim_text = text.clone();
+                    hud.mic_silent = false;
                     if detected_language.is_some() {
                         hud.detected_language = detected_language;
                     }
@@ -927,6 +974,19 @@ async fn start_dictation_internal(
     Ok(())
 }
 
+/// Shown in the pill while the default microphone stands in for the chosen one.
+const MIC_REPLACED: &str = "MIC_REPLACED";
+
+fn show_mic_silence(app: &AppHandle, generation: u64, silent: bool) {
+    let state = app.state::<AppState>();
+    if state.hud_generation.load(Ordering::SeqCst) != generation {
+        return;
+    }
+    let Some(mut hud) = state.hud_state.lock().ok().map(|g| g.clone()) else { return };
+    hud.mic_silent = silent;
+    emit_hud_state(app, &state, hud);
+}
+
 /// The release of a held key never arrives when the lock screen or an administrator prompt opens
 /// in between. Without this the microphone would keep recording until the app is restarted.
 fn watch_for_lost_key_release(app: AppHandle, generation: u64) {
@@ -949,16 +1009,20 @@ fn watch_for_lost_key_release(app: AppHandle, generation: u64) {
 /// How long to keep recording after the key was released.
 const LAST_SYLLABLE: Duration = Duration::from_millis(220);
 
-/// Below this level the recording holds no sound at all, not even room noise: the microphone is
-/// muted, or Windows does not let the app use it.
-const SILENT_MICROPHONE_DBFS: f32 = -80.0;
-
-fn not_transcribed_message(failure: Option<FailureReason>) -> &'static str {
-    match failure {
-        Some(FailureReason::KeyRejected) => "API key rejected, audio saved",
-        Some(FailureReason::LimitReached) => "Key limit reached, audio saved",
-        Some(FailureReason::NoConnection) | None => "No connection, audio saved",
+fn not_transcribed_message(failure: Option<FailureReason>, limit: Option<Duration>) -> String {
+    match (failure, limit) {
+        (Some(FailureReason::KeyRejected), _) => "API key rejected, audio saved".into(),
+        (Some(FailureReason::LimitReached), Some(left)) => {
+            format!("Key limit until {}, audio saved", clock_time(left))
+        }
+        (Some(FailureReason::LimitReached), None) => "Key limit reached, audio saved".into(),
+        (Some(FailureReason::NoConnection) | None, _) => "No connection, audio saved".into(),
     }
+}
+
+/// The local time `left` from now, rounded up to the next minute.
+fn clock_time(left: Duration) -> String {
+    (Local::now() + left + Duration::from_secs(59)).format("%H:%M").to_string()
 }
 
 /// A dictation whose microphone is off and whose transcript is still on its way.
@@ -1115,7 +1179,8 @@ async fn finish_dictation(
         hud_status = HudStatus::Error;
         if outcome.incomplete {
             insertion_status = "NotTranscribed".to_string();
-            hud_msg = Some(not_transcribed_message(outcome.failure).to_string());
+            let limit = state.key_pool.lock().ok().and_then(|pool| final_pass_limit(&pool));
+            hud_msg = Some(not_transcribed_message(outcome.failure, limit));
             hide_delay_ms = 3200;
         } else {
             hud_msg = Some(if outcome.duration_ms < 250 {
@@ -1276,6 +1341,8 @@ async fn finish_dictation(
             api_key_slot: Some(outcome.api_key_slot),
             session_recovered: outcome.session_recovered,
             word_count: processed_text.split_whitespace().count(),
+            translate_to: (active.trigger == ActiveTrigger::Translate)
+                .then(|| cfg.translate_target_language.clone()),
         };
         if let Err(e) = state.vault.upsert_entry(entry) {
             tracing::warn!("Failed to persist Audio Vault entry: {e}");
@@ -1309,6 +1376,7 @@ async fn finish_dictation(
                 is_test_pad: active.test_pad_mode,
                 is_voice_edit: previous_hud.is_voice_edit,
                 session_recovered: outcome.session_recovered,
+                mic_silent: false,
             },
         );
         schedule_hud_idle_or_hide(app, state, hide_delay_ms);
@@ -1450,8 +1518,9 @@ fn apply_config_update(
 ) -> Result<AppConfig, String> {
     next.sanitize();
     hotkey::validate_shortcuts(&next)?;
+    let previous = state.current_config();
     let vault_dir = custom_vault_dir(&next);
-    if vault_dir != custom_vault_dir(&state.current_config()) {
+    if vault_dir != custom_vault_dir(&previous) {
         state
             .vault
             .set_custom_dir(vault_dir.as_deref())
@@ -1461,12 +1530,14 @@ fn apply_config_update(
     next.save_to_file(&state.config_path)
         .map_err(|e| format!("Failed to save config: {e}"))?;
 
-    if next.launch_at_startup {
-        if let Err(e) = app.autolaunch().enable() {
-            tracing::warn!("Could not enable OS autostart: {e}");
+    // Only when this setting was changed: it may have been switched off in the Task Manager, and
+    // saving another setting must not switch it on again.
+    if next.launch_at_startup != previous.launch_at_startup {
+        let startup = app.autolaunch();
+        let changed = if next.launch_at_startup { startup.enable() } else { startup.disable() };
+        if let Err(e) = changed {
+            tracing::warn!("Could not change the startup entry: {e}");
         }
-    } else if let Err(e) = app.autolaunch().disable() {
-        tracing::warn!("Could not disable OS autostart: {e}");
     }
 
     if let Ok(mut guard) = state.config.lock() {
@@ -1555,6 +1626,8 @@ fn get_app_snapshot(app: AppHandle, state: State<'_, AppState>) -> Result<AppSna
         data_dir: state.data_dir.display().to_string(),
         model_id: GEMINI_TRANSCRIBE_LIVE_MODEL_ID.to_string(),
         avg_rtt_ms,
+        app_version: APP_VERSION,
+        update: state.update.lock().ok().and_then(|g| g.clone()),
     })
 }
 
@@ -1667,6 +1740,7 @@ fn simulate_hud_state(
         is_test_pad: false,
         is_voice_edit: false,
         session_recovered: parsed == HudStatus::Recovering,
+        mic_silent: false,
     };
 
     emit_hud_state(&app, &state, payload.clone());
@@ -1943,6 +2017,10 @@ async fn retranscribe_vault_entry(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<VaultEntry, String> {
+    retranscribe(&app, &state, id).await
+}
+
+async fn retranscribe(app: &AppHandle, state: &AppState, id: String) -> Result<VaultEntry, String> {
     let mut entry = state
         .vault
         .get_entry(&id)
@@ -1964,7 +2042,7 @@ async fn retranscribe_vault_entry(
     };
 
     let accurate = if cfg.final_pass_enabled {
-        transcribe_wav_accurately(&state, &wav_path, &setup).await.ok()
+        transcribe_wav_accurately(state, &wav_path, &setup).await.ok()
     } else {
         None
     };
@@ -1985,16 +2063,24 @@ async fn retranscribe_vault_entry(
         )
         .await
         .map_err(|e| {
-            emit_keys_updated(&app, &state);
+            emit_keys_updated(app, state);
             e.to_string()
         })?,
     };
 
-    let final_text = if replay.transcript.trim().is_empty() {
-        String::new()
-    } else {
-        cfg.apply_snippets(replay.transcript.trim())
-    };
+    let mut spoken = replay.transcript.trim().to_string();
+    if let Some(language) = entry.translate_to.as_deref().filter(|_| !spoken.is_empty()) {
+        let keys = Some(state.keys_path.as_path());
+        match kotha_core::translate_text(&state.key_pool, keys, &spoken, language, &cfg.translate_model).await {
+            Ok(translated) => spoken = translated.text,
+            Err(e) if !entry.transcript.trim().is_empty() => {
+                tracing::warn!("Translation failed again: {e}");
+                return Err("It could not be translated this time. The old text is kept.".to_string());
+            }
+            Err(e) => tracing::warn!("Translation failed, using the transcript: {e}"),
+        }
+    }
+    let final_text = if spoken.is_empty() { String::new() } else { cfg.apply_snippets(&spoken) };
     // A failed retry must not replace a transcript that is already there.
     if !entry.transcript.trim().is_empty() {
         if final_text.is_empty() {
@@ -2018,9 +2104,54 @@ async fn retranscribe_vault_entry(
     )
     .map_err(|e| format!("Failed to update Audio Vault entry: {e}"))?;
 
-    emit_vault_updated(&app, &state);
-    emit_keys_updated(&app, &state);
+    emit_vault_updated(app, state);
+    emit_keys_updated(app, state);
     Ok(entry)
+}
+
+/// Transcribes the newest recording again and leaves the text on the clipboard. Used from the tray,
+/// where the user cannot see which window would receive it.
+async fn retry_last_recording(app: &AppHandle, state: &AppState) {
+    if state.is_dictating() {
+        return;
+    }
+    let cfg = state.current_config();
+    let generation = state.hud_generation.fetch_add(1, Ordering::SeqCst) + 1;
+    let show = |status: HudStatus, message: Option<String>| {
+        if state.hud_generation.load(Ordering::SeqCst) != generation {
+            return;
+        }
+        let mut hud = HudStatePayload::idle(&cfg);
+        hud.status = status;
+        hud.message = message;
+        window_ctrl::show_overlay_without_focus(app, cfg.pill_position);
+        emit_hud_state(app, state, hud);
+        if status != HudStatus::Processing {
+            schedule_hud_idle_or_hide(app, state, 3200);
+        }
+    };
+    let Some(last) = newest_entry(state, |_| true) else {
+        return show(HudStatus::Error, Some("No recording yet".into()));
+    };
+    show(HudStatus::Processing, None);
+    match retranscribe(app, state, last.id).await {
+        Ok(entry) if entry.transcript.trim().is_empty() => {
+            show(HudStatus::Error, Some("No speech".into()));
+        }
+        Ok(entry) => match injector::copy_text_to_clipboard(&entry.transcript) {
+            Ok(()) => show(HudStatus::CopiedFallback, Some("Copied, press Ctrl+V".into())),
+            Err(_) => show(HudStatus::Error, Some("See Audio Vault".into())),
+        },
+        Err(e) => {
+            tracing::warn!("Retry failed: {e}");
+            show(HudStatus::Error, Some("Retry failed, audio saved".into()));
+        }
+    }
+}
+
+fn newest_entry(state: &AppState, wanted: impl Fn(&VaultEntry) -> bool) -> Option<VaultEntry> {
+    let entries = state.vault.list_entries().ok()?;
+    entries.into_iter().filter(|e| wanted(e)).max_by_key(|e| e.created_at)
 }
 
 async fn transcribe_wav_accurately(
@@ -2224,6 +2355,114 @@ fn list_microphones() -> Vec<AudioDeviceInfo> {
     audio_capture::list_input_devices()
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MicTestPayload {
+    /// Loudness of the last tenth of a second, 0 at most.
+    dbfs: f32,
+    running: bool,
+}
+
+const MIC_TEST_LENGTH: Duration = Duration::from_secs(12);
+
+/// Listens for a few seconds and reports only how loud it is. The sound itself is thrown away.
+#[tauri::command]
+async fn start_mic_test(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    device: Option<String>,
+) -> Result<String, String> {
+    let _op_guard = state.session_op_lock.lock().await;
+    if state.is_dictating() {
+        return Err("Finish the dictation first.".to_string());
+    }
+    stop_mic_test_now(&state).await;
+    let id = state.mic_test_id.fetch_add(1, Ordering::SeqCst) + 1;
+    let app_for_levels = app.clone();
+    let capture = tokio::task::spawn_blocking(move || {
+        AudioCapture::start(
+            device,
+            move |pcm| {
+                let _ = app_for_levels.emit(
+                    EVENT_MIC_TEST,
+                    MicTestPayload { dbfs: level_dbfs(pcm), running: true },
+                );
+            },
+            |_| {},
+            || {},
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let name = capture.used().name.clone();
+    if let Ok(mut guard) = state.mic_test.lock() {
+        *guard = Some(capture);
+    }
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(MIC_TEST_LENGTH).await;
+        let state = app.state::<AppState>();
+        if state.mic_test_id.load(Ordering::SeqCst) == id {
+            stop_mic_test_now(&state).await;
+            let _ = app.emit(EVENT_MIC_TEST, MicTestPayload { dbfs: -120.0, running: false });
+        }
+    });
+    Ok(name)
+}
+
+#[tauri::command]
+async fn stop_mic_test(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    stop_mic_test_now(&state).await;
+    let _ = app.emit(EVENT_MIC_TEST, MicTestPayload { dbfs: -120.0, running: false });
+    Ok(())
+}
+
+async fn stop_mic_test_now(state: &AppState) {
+    let running = state.mic_test.lock().ok().and_then(|mut g| g.take());
+    if let Some(capture) = running {
+        state.mic_test_id.fetch_add(1, Ordering::SeqCst);
+        // Closing the device can take a moment.
+        let _ = tokio::task::spawn_blocking(move || drop(capture)).await;
+    }
+}
+
+#[tauri::command]
+async fn check_for_updates_now(app: AppHandle) -> Result<UpdateInfo, String> {
+    look_for_update(&app).await
+}
+
+async fn look_for_update(app: &AppHandle) -> Result<UpdateInfo, String> {
+    let info = check_for_update(APP_VERSION).await.map_err(|e| {
+        tracing::info!("Update check failed: {e}");
+        "Could not ask GitHub for the newest version. Try again later.".to_string()
+    })?;
+    let state = app.state::<AppState>();
+    if let Ok(mut guard) = state.update.lock() {
+        *guard = Some(info.clone());
+    }
+    if let Some(version) = info.latest.as_ref().filter(|_| info.newer) {
+        let guard = state.tray_handles.lock();
+        if let Ok(Some(handles)) = guard.as_deref() {
+            let _ = handles.update_item.set_text(format!("Get Version {version}"));
+        }
+        drop(guard);
+    }
+    let _ = app.emit(EVENT_UPDATE_INFO, &info);
+    Ok(info)
+}
+
+/// Only tells the user about a new version. Installing it stays their decision.
+fn spawn_update_checks(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        loop {
+            if app.state::<AppState>().current_config().check_for_updates {
+                let _ = look_for_update(&app).await;
+            }
+            tokio::time::sleep(Duration::from_secs(12 * 60 * 60)).await;
+        }
+    });
+}
+
 #[tauri::command]
 fn export_portable_config(state: State<'_, AppState>) -> Result<String, String> {
     let bundle = PortableConfigBundle {
@@ -2378,6 +2617,14 @@ fn setup_tray(app: &AppHandle, cfg: &AppConfig) -> Result<(), String> {
         None::<&str>,
     )
     .map_err(|e| e.to_string())?;
+    let retry_item =
+        MenuItem::with_id(app, "retry_last", "Retry Last Recording", true, None::<&str>)
+            .map_err(|e| e.to_string())?;
+    let copy_item = MenuItem::with_id(app, "copy_last", "Copy Last Text", true, None::<&str>)
+        .map_err(|e| e.to_string())?;
+    let update_item =
+        MenuItem::with_id(app, "update", "Check for Updates", true, None::<&str>)
+            .map_err(|e| e.to_string())?;
     let sep = PredefinedMenuItem::separator(app).map_err(|e| e.to_string())?;
     let quit_item =
         MenuItem::with_id(app, "quit", "Quit Justsay", true, None::<&str>).map_err(|e| e.to_string())?;
@@ -2386,9 +2633,12 @@ fn setup_tray(app: &AppHandle, cfg: &AppConfig) -> Result<(), String> {
         app,
         &[
             &dictate_item,
+            &retry_item,
+            &copy_item,
             &open_studio_item,
             &mode_submenu,
             &autostart_item,
+            &update_item,
             &sep,
             &quit_item,
         ],
@@ -2417,6 +2667,45 @@ fn setup_tray(app: &AppHandle, cfg: &AppConfig) -> Result<(), String> {
                 app_handle
                     .state::<HotkeyController>()
                     .send(HotkeyCommand::Toggle);
+            }
+            "retry_last" => {
+                let handle = app_handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    retry_last_recording(&handle, &handle.state::<AppState>()).await;
+                });
+            }
+            "copy_last" => {
+                let st = app_handle.state::<AppState>();
+                if let Some(entry) = newest_entry(&st, |e| !e.transcript.trim().is_empty()) {
+                    if let Err(e) = injector::copy_text_to_clipboard(&entry.transcript) {
+                        tracing::warn!("Could not copy the last text: {e}");
+                    }
+                }
+            }
+            "update" => {
+                let st = app_handle.state::<AppState>();
+                let newer = st.update.lock().is_ok_and(|g| g.as_ref().is_some_and(|u| u.newer));
+                if newer {
+                    let _ = open_external_url(DOWNLOAD_PAGE.to_string());
+                    return;
+                }
+                let handle = app_handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    let text = match look_for_update(&handle).await {
+                        Ok(info) if info.newer => {
+                            window_ctrl::show_and_focus_studio(&handle);
+                            return;
+                        }
+                        Ok(_) => format!("Up to Date ({APP_VERSION})"),
+                        Err(_) => "Check for Updates (Failed)".to_string(),
+                    };
+                    let st = handle.state::<AppState>();
+                    let guard = st.tray_handles.lock();
+                    if let Ok(Some(handles)) = guard.as_deref() {
+                        let _ = handles.update_item.set_text(text);
+                    }
+                    drop(guard);
+                });
             }
             "open_studio" => {
                 window_ctrl::show_and_focus_studio(app_handle);
@@ -2460,9 +2749,41 @@ fn setup_tray(app: &AppHandle, cfg: &AppConfig) -> Result<(), String> {
             mode_smart_item,
             mode_verbatim_item,
             autostart_item,
+            update_item,
         });
     }
     Ok(())
+}
+
+fn is_trial() -> bool {
+    std::env::var_os("JUSTSAY_DATA_DIR").is_some_and(|dir| !dir.is_empty())
+}
+
+/// The installer and the portable file have different names.
+fn is_installed_copy() -> bool {
+    !cfg!(debug_assertions)
+        && std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.file_stem().map(|name| name == "kotha-desktop"))
+            .unwrap_or(false)
+}
+
+/// Whether to write the startup entry when the app opens. After the first start it is only
+/// refreshed, because it may still point to a portable copy that was deleted since.
+fn should_register_startup(
+    is_trial: bool,
+    is_first_run: bool,
+    wanted: bool,
+    enabled: Option<bool>,
+    is_installed: bool,
+) -> bool {
+    !is_trial
+        && wanted
+        && match enabled {
+            Some(true) => is_installed,
+            Some(false) => is_first_run,
+            None => false,
+        }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -2471,10 +2792,14 @@ pub fn run() {
     let autostart_arg = std::env::args().any(|a| a == "--autostart");
     let (hotkeys, hotkey_commands) = HotkeyController::new();
 
-    tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+    let mut builder = tauri::Builder::default();
+    // A trial with its own data folder may run beside the installed copy.
+    if !is_trial() {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             window_ctrl::show_and_focus_studio(app);
-        }))
+        }));
+    }
+    builder
         .plugin(tauri_plugin_autostart::init(
             MacosLauncher::LaunchAgent,
             Some(vec!["--autostart"]),
@@ -2499,10 +2824,15 @@ pub fn run() {
             let cfg = state.current_config();
 
             // Enable OS autostart on first run when config.launch_at_startup == true
-            if state.is_first_run && cfg.launch_at_startup {
-                if let Ok(false) = handle.autolaunch().is_enabled() {
-                    let _ = handle.autolaunch().enable();
-                }
+            let enabled = handle.autolaunch().is_enabled().ok();
+            if should_register_startup(
+                is_trial(),
+                state.is_first_run,
+                cfg.launch_at_startup,
+                enabled,
+                is_installed_copy(),
+            ) {
+                let _ = handle.autolaunch().enable();
             }
 
             window_ctrl::configure_overlay_window(handle);
@@ -2525,6 +2855,7 @@ pub fn run() {
             }
 
             spawn_hydrogen_vocab_scheduler(handle.clone());
+            spawn_update_checks(handle.clone());
 
             if cfg.keep_idle_pill_docked {
                 window_ctrl::show_overlay_without_focus(handle, cfg.pill_position);
@@ -2561,6 +2892,9 @@ pub fn run() {
             grab_backdrop,
             delete_vault_entry,
             list_microphones,
+            start_mic_test,
+            stop_mic_test,
+            check_for_updates_now,
             export_portable_config,
             import_portable_config,
             copy_to_clipboard,
@@ -2719,6 +3053,33 @@ fn open_path_in_os(path: &std::path::Path, select_file: bool) -> Result<(), Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_is_not_switched_on_behind_the_users_back() {
+        assert!(should_register_startup(false, true, true, Some(false), false), "first start");
+        assert!(!should_register_startup(false, false, true, Some(false), true), "off in Task Manager");
+        assert!(should_register_startup(false, false, true, Some(true), true), "refresh the path");
+        assert!(!should_register_startup(false, false, true, Some(true), false), "portable copy");
+        assert!(!should_register_startup(false, true, false, Some(false), true));
+        assert!(!should_register_startup(true, true, true, Some(false), true), "a trial");
+    }
+
+    #[test]
+    fn a_used_up_limit_names_the_time_it_ends() {
+        let limit = Some(FailureReason::LimitReached);
+        let text = not_transcribed_message(limit, Some(Duration::from_secs(600)));
+        assert!(text.starts_with("Key limit until ") && text.ends_with(", audio saved"), "{text}");
+        assert_eq!(not_transcribed_message(limit, None), "Key limit reached, audio saved");
+        assert_eq!(not_transcribed_message(None, None), "No connection, audio saved");
+    }
+
+    #[test]
+    fn every_file_has_the_same_version() {
+        for file in [include_str!("../tauri.conf.json"), include_str!("../../package.json")] {
+            let json: serde_json::Value = serde_json::from_str(file).unwrap();
+            assert_eq!(json["version"], APP_VERSION);
+        }
+    }
 
     #[test]
     fn hud_status_parses_all_variants_case_insensitively() {

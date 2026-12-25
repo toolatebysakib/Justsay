@@ -6,14 +6,16 @@ import { GlassPill, type PillMotion } from './GlassPill';
 import { SCENES } from './scenes';
 import './lab.css';
 
-const STATES: Array<{ id: string; label: string; status: HudStatus; message?: string }> = [
+const STATES: Array<{ id: string; label: string; status: HudStatus; message?: string; micSilent?: boolean }> = [
   { id: 'idle', label: 'Idle', status: 'idle' },
   { id: 'listening', label: 'Listening', status: 'listening' },
   { id: 'thinking', label: 'Thinking', status: 'processing' },
   { id: 'done', label: 'Done', status: 'inserted' },
   { id: 'copied', label: 'Copied', status: 'copied_fallback', message: 'Copied, press Ctrl+V' },
   { id: 'error', label: 'Error', status: 'error', message: 'No connection, audio saved' },
-  { id: 'key', label: 'Key error', status: 'error', message: 'Key limit reached, audio saved' },
+  { id: 'key', label: 'Key error', status: 'error', message: 'Key limit until 14:00, audio saved' },
+  { id: 'silent', label: 'No sound', status: 'listening', micSilent: true },
+  { id: 'other-mic', label: 'Other mic', status: 'listening', message: 'MIC_REPLACED' },
   { id: 'translate', label: 'Translate', status: 'listening', message: 'TRANSLATE' },
   { id: 'translating', label: 'Translating', status: 'processing', message: 'TRANSLATE' },
 ];
@@ -111,7 +113,7 @@ export function GlassLab() {
     return () => window.clearInterval(timer);
   }, [speaking]);
 
-  const hud: HudState = { ...createIdleHud('VERBATIM'), status: chosen.status, message: chosen.message ?? null };
+  const hud: HudState = { ...createIdleHud('VERBATIM'), status: chosen.status, message: chosen.message ?? null, micSilent: chosen.micSilent };
   const choice = (label: string, on: boolean, pick: () => void) => (
     <button key={label} type="button" aria-pressed={on} onClick={pick}>
       {label}

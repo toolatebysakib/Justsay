@@ -129,7 +129,8 @@
   width: 54px;
 }
 .glass-pill.state-error,
-.glass-pill.state-copied_fallback {
+.glass-pill.state-copied_fallback,
+.glass-pill.has-notice {
   padding: 0 14px 0 12px;
   max-width: 264px;
 }
@@ -211,6 +212,12 @@
 }
 .on-light .is-error svg {
   color: #b3160c;
+}
+.on-dark .is-warning svg {
+  color: #ffc46b;
+}
+.on-light .is-warning svg {
+  color: #8a4b00;
 }
 .on-dark .is-done svg,
 .on-dark .glass-check {

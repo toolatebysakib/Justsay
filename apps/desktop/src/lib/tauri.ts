@@ -13,9 +13,11 @@ import type {
   HydrogenSyncOutcome,
   KeyTestResult,
   MicrophoneDevice,
+  MicTestLevel,
   PortableConfigBundle,
   RotationStrategy,
   SimulateHudParams,
+  UpdateInfo,
   VaultComparison,
   VaultEntry,
 } from './types';
@@ -47,6 +49,7 @@ function normalizeHudState(raw: unknown, fallbackMode: AppConfig['transcriptionM
     elapsedMs: Number(r.elapsedMs ?? r.elapsed_ms ?? 0),
     sessionRecovered: Boolean(r.sessionRecovered ?? r.session_recovered ?? false),
     isVoiceEdit: Boolean(r.isVoiceEdit ?? r.is_voice_edit ?? false),
+    micSilent: Boolean(r.micSilent),
   };
 }
 
@@ -62,6 +65,7 @@ function normalizeKeyPool(raw: unknown): ApiKeyPoolSnapshot {
       slots,
       configuredCount: obj.configuredCount as number | undefined,
       healthyCount: obj.healthyCount as number | undefined,
+      finalPassResetsAt: obj.finalPassResetsAt as number | null | undefined,
     };
   }
   return { strategy: 'priority', slots: [] };
@@ -158,6 +162,7 @@ function normalizeSnapshot(raw: unknown): AppSnapshot {
     trayActive: Boolean(obj.trayActive ?? obj.tray_active ?? true),
     modelId: String(obj.modelId ?? obj.model_id ?? 'gemini-transcribe-live-1'),
     avgRttMs,
+    update: (obj.update ?? null) as UpdateInfo | null,
   };
 }
 
@@ -365,6 +370,32 @@ export async function listMicrophones(): Promise<MicrophoneDevice[]> {
   }
   const raw = await invoke<unknown>('list_microphones');
   return normalizeMicrophones(raw);
+}
+
+/** Listens for a few seconds and reports the loudness. Returns the name of the microphone. */
+export async function startMicTest(device: string | null): Promise<string> {
+  if (!hasTauri()) return getBrowserPreview().startMicTest(device);
+  return invoke<string>('start_mic_test', { device });
+}
+
+export async function stopMicTest(): Promise<void> {
+  if (!hasTauri()) return getBrowserPreview().stopMicTest();
+  await invoke('stop_mic_test');
+}
+
+export async function onMicTest(cb: (level: MicTestLevel) => void): Promise<UnlistenFn> {
+  if (!hasTauri()) return getBrowserPreview().onMicTest(cb);
+  return listen<MicTestLevel>('kotha://mic-test', (ev) => cb(ev.payload));
+}
+
+export async function checkForUpdatesNow(): Promise<UpdateInfo> {
+  if (!hasTauri()) return getBrowserPreview().checkForUpdates();
+  return invoke<UpdateInfo>('check_for_updates_now');
+}
+
+export async function onUpdateInfo(cb: (info: UpdateInfo) => void): Promise<UnlistenFn> {
+  if (!hasTauri()) return () => {};
+  return listen<UpdateInfo>('kotha://update-info', (ev) => cb(ev.payload));
 }
 
 export async function exportPortableConfig(): Promise<PortableConfigBundle> {
