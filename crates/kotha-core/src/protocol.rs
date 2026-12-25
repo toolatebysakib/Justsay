@@ -476,7 +476,7 @@ impl TranscriptAssembler {
     }
 }
 
-fn join_segments(a: &str, b: &str) -> String {
+pub(crate) fn join_segments(a: &str, b: &str) -> String {
     let left = a.trim_end();
     let right = b.trim_start();
     if left.is_empty() {

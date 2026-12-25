@@ -1,0 +1,2 @@
+# Used only if the download route itself cannot run.
+/download/* https://github.com/toolatebysakib/Justsay/releases/latest 302

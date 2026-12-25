@@ -119,6 +119,7 @@ async fn main() {
             ..Default::default()
         },
         debug_drop_after_bytes: None,
+        final_pass: false,
     };
     let session = LiveSession::start(pool_arc.clone(), None, vault.clone(), opts, Some(ev_tx)).unwrap();
     for chunk in en_pcm.chunks(TARGET_CHUNK_BYTES) {
@@ -149,6 +150,7 @@ async fn main() {
             ..Default::default()
         },
         debug_drop_after_bytes: None,
+        final_pass: false,
     };
     let session_v = LiveSession::start(pool_arc.clone(), None, vault.clone(), opts_verb, None).unwrap();
     for chunk in en_pcm.chunks(TARGET_CHUNK_BYTES) {
@@ -168,6 +170,7 @@ async fn main() {
             ..Default::default()
         },
         debug_drop_after_bytes: None,
+        final_pass: false,
     };
     let session_bn = LiveSession::start(pool_arc.clone(), None, vault.clone(), opts_bn, None).unwrap();
     for chunk in bn_pcm.chunks(TARGET_CHUNK_BYTES) {
@@ -232,6 +235,7 @@ async fn main() {
             ..Default::default()
         },
         debug_drop_after_bytes: Some(25_600), // drop ~0.8s into speech
+        final_pass: false,
     };
     let session_rec = LiveSession::start(pool_arc.clone(), None, vault.clone(), opts_drop, Some(rec_tx)).unwrap();
     for chunk in en_pcm.chunks(TARGET_CHUNK_BYTES) {

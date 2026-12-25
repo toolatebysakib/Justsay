@@ -76,12 +76,8 @@ impl HydrogenState {
     }
 
     pub fn save_to_file(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
         let data = serde_json::to_string_pretty(self)?;
-        std::fs::write(path, data)?;
-        Ok(())
+        crate::storage::write_atomic(path, data.as_bytes())
     }
 
     pub fn reset_stale_days(&mut self, today: &str) {
@@ -396,7 +392,8 @@ pub async fn sync_english_vocab_with_hydrogen(
         let resp = match client.post(&url).json(&body).send().await {
             Ok(r) => r,
             Err(e) => {
-                let msg = format!("Hydrogen network error on K{slot}: {e}");
+                // The request URL carries the API key, so it must not reach the saved error text.
+                let msg = format!("Hydrogen network error on K{slot}: {}", e.without_url());
                 last_err = Some(msg);
                 continue;
             }

@@ -4,6 +4,8 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use crate::error::{KothaError, Result};
+use crate::secrets;
+use crate::storage;
 
 pub const MAX_API_KEYS: usize = 5;
 
@@ -50,6 +52,10 @@ pub struct ApiKeySlot {
     pub last_used_at: Option<DateTime<Utc>>,
     pub last_tested_at: Option<DateTime<Utc>>,
     pub last_error: Option<String>,
+    /// Encrypted form of a key this Windows account could not decrypt. Written back
+    /// unchanged so a temporary failure never destroys the stored key.
+    #[serde(skip)]
+    unreadable_key: Option<String>,
 }
 
 /// Safe redaction for UI & logs (never leaks full key).
@@ -78,6 +84,9 @@ pub struct ApiKeyPool {
     pub strategy: RotationStrategy,
     pub round_robin_cursor: usize,
     pub slots: Vec<ApiKeySlot>,
+    /// Set when a key was loaded from a plain-text file and still has to be encrypted.
+    #[serde(skip)]
+    needs_sealing: bool,
 }
 
 impl Default for ApiKeyPool {
@@ -103,12 +112,14 @@ impl ApiKeyPool {
                 last_used_at: None,
                 last_tested_at: None,
                 last_error: None,
+                unreadable_key: None,
             })
             .collect();
         Self {
             strategy: RotationStrategy::Priority,
             round_robin_cursor: 0,
             slots,
+            needs_sealing: false,
         }
     }
 
@@ -116,25 +127,51 @@ impl ApiKeyPool {
         if !path.exists() {
             return Ok(Self::new());
         }
-        let raw = std::fs::read_to_string(path)?;
-        let mut pool: Self = serde_json::from_str(&raw)?;
+        let raw = storage::read_text(path)?;
+        let mut pool: Self = match serde_json::from_str(&raw) {
+            Ok(pool) => pool,
+            Err(e) => {
+                tracing::warn!("API key file is unreadable ({e}); starting with an empty pool");
+                storage::set_aside_corrupt(path);
+                return Ok(Self::new());
+            }
+        };
         pool.normalize_slots();
+        for slot in &mut pool.slots {
+            if slot.key.is_empty() {
+                continue;
+            }
+            if !secrets::is_sealed(&slot.key) {
+                pool.needs_sealing = secrets::can_seal();
+                continue;
+            }
+            match secrets::unseal(&slot.key) {
+                Ok(plain) => slot.key = plain,
+                Err(e) => {
+                    slot.unreadable_key = Some(std::mem::take(&mut slot.key));
+                    slot.health = KeyHealth::Untested;
+                    slot.last_error = Some(format!("{e}. Paste the key again."));
+                }
+            }
+        }
         Ok(pool)
     }
 
+    /// True when the file on disk still holds a plain-text key that should be encrypted.
+    pub fn needs_sealing(&self) -> bool {
+        self.needs_sealing
+    }
+
     pub fn save_to_file(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+        let mut on_disk = self.clone();
+        for slot in &mut on_disk.slots {
+            slot.key = match (&slot.unreadable_key, slot.key.is_empty()) {
+                (Some(sealed), true) => sealed.clone(),
+                _ => secrets::seal(&slot.key)?,
+            };
         }
-        let data = serde_json::to_string_pretty(self)?;
-        std::fs::write(path, data)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let perms = std::fs::Permissions::from_mode(0o600);
-            let _ = std::fs::set_permissions(path, perms);
-        }
-        Ok(())
+        let data = serde_json::to_string_pretty(&on_disk)?;
+        storage::write_atomic(path, data.as_bytes())
     }
 
     fn normalize_slots(&mut self) {
@@ -155,6 +192,9 @@ impl ApiKeyPool {
         let trimmed = key.trim().to_string();
         let changed = entry.key != trimmed;
         entry.key = trimmed;
+        if !entry.key.is_empty() {
+            entry.unreadable_key = None;
+        }
         if let Some(lbl) = label {
             let l = lbl.trim();
             if !l.is_empty() {
@@ -180,6 +220,7 @@ impl ApiKeyPool {
         }
         let entry = &mut self.slots[slot - 1];
         entry.key.clear();
+        entry.unreadable_key = None;
         entry.health = KeyHealth::Untested;
         entry.latency_ema_ms = None;
         entry.consecutive_failures = 0;
@@ -231,7 +272,9 @@ impl ApiKeyPool {
             .collect();
 
         if candidates.is_empty() {
-            // If all non-invalid keys are in cooldown, pick the one whose cooldown expires earliest
+            // If all non-invalid keys are in cooldown, pick the one whose cooldown expires earliest.
+            // A rejected key is the last resort: one 403 from a proxy or a blocked network must not
+            // disable the only key for good, and the next success marks it healthy again.
             let mut fallback: Vec<&ApiKeySlot> = self
                 .slots
                 .iter()
@@ -239,15 +282,14 @@ impl ApiKeyPool {
                     s.enabled
                         && !s.key.trim().is_empty()
                         && !exclude_slots.contains(&s.slot)
-                        && s.health != KeyHealth::Invalid
                 })
                 .collect();
             if fallback.is_empty() {
                 return Err(KothaError::AllKeysExhausted(
-                    "All configured keys are disabled, invalid, or already failed in this session.".into(),
+                    "All configured keys are disabled or already failed in this session.".into(),
                 ));
             }
-            fallback.sort_by_key(|s| s.cooldown_until.unwrap_or(now));
+            fallback.sort_by_key(|s| (s.health == KeyHealth::Invalid, s.cooldown_until.unwrap_or(now)));
             let picked = fallback[0];
             return Ok((picked.slot, picked.key.clone()));
         }
@@ -480,6 +522,61 @@ mod tests {
         assert!(!m1.contains("Example"));
         assert_eq!(detect_key_format("AQ.Ab8RN6ExampleTestKey1234"), "AI Studio (AQ)");
         assert_eq!(detect_key_format("AIzaSyTestExampleKey5678"), "AI Studio (AIza)");
+    }
+
+    #[test]
+    fn saved_keys_are_encrypted_where_supported_and_load_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keys.json");
+        let mut pool = ApiKeyPool::new();
+        pool.set_slot_key(1, "AIzaSecretKeyValue1234".into(), None, None).unwrap();
+        pool.save_to_file(&path).unwrap();
+
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(raw.contains("SecretKeyValue"), !secrets::can_seal());
+
+        let loaded = ApiKeyPool::load_or_default(&path).unwrap();
+        assert_eq!(loaded.slots[0].key, "AIzaSecretKeyValue1234");
+        assert!(!loaded.needs_sealing() || !secrets::can_seal());
+    }
+
+    #[test]
+    fn plain_text_key_file_from_older_versions_is_upgraded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keys.json");
+        let mut pool = ApiKeyPool::new();
+        pool.set_slot_key(2, "AIzaOldPlainTextKey".into(), None, None).unwrap();
+        std::fs::write(&path, serde_json::to_string(&pool).unwrap()).unwrap();
+
+        let loaded = ApiKeyPool::load_or_default(&path).unwrap();
+        assert_eq!(loaded.slots[1].key, "AIzaOldPlainTextKey");
+        assert_eq!(loaded.needs_sealing(), secrets::can_seal());
+    }
+
+    #[test]
+    fn undecryptable_key_is_reported_but_never_erased() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keys.json");
+        let mut pool = ApiKeyPool::new();
+        pool.slots[0].key = format!("{}bm90LXJlYWw=", secrets::SEALED_PREFIX);
+        std::fs::write(&path, serde_json::to_string(&pool).unwrap()).unwrap();
+
+        let loaded = ApiKeyPool::load_or_default(&path).unwrap();
+        assert_eq!(loaded.configured_count(), 0);
+        assert!(loaded.slots[0].last_error.is_some());
+        loaded.save_to_file(&path).unwrap();
+        assert!(std::fs::read_to_string(&path).unwrap().contains("bm90LXJlYWw="));
+    }
+
+    #[test]
+    fn corrupt_key_file_is_set_aside_instead_of_crashing_the_app() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keys.json");
+        std::fs::write(&path, "{\"strategy\": \"prio").unwrap();
+        let pool = ApiKeyPool::load_or_default(&path).unwrap();
+        assert_eq!(pool.configured_count(), 0);
+        assert!(!path.exists());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]

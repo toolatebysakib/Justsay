@@ -110,6 +110,12 @@ export interface AppConfig {
   vaultDir?: string | null;
   translateShortcut?: string;
   translateTargetLanguage?: string;
+  /** Empty = the app chooses. */
+  translateModel?: string;
+  finalPassEnabled?: boolean;
+  liveGlass?: boolean;
+  pillMotion?: 'auto' | 'always' | 'calm';
+  checkForUpdates?: boolean;
   hasSeenOnboarding?: boolean;
 }
 
@@ -140,6 +146,8 @@ export interface ApiKeyPoolSnapshot {
   slots: ApiKeyPublicInfo[];
   configuredCount?: number;
   healthyCount?: number;
+  /** When the careful second pass works again (ms), if every key has used up its limit for it. */
+  finalPassResetsAt?: number | null;
 }
 
 export interface KeyTestResult {
@@ -168,6 +176,19 @@ export interface VaultEntry {
   apiKeySlot: number | null;
   sessionRecovered: boolean;
   wordCount: number;
+  translateTo?: string;
+}
+
+export interface ComparedText {
+  name: string;
+  text: string | null;
+  error: string | null;
+  elapsedMs: number;
+}
+
+export interface VaultComparison {
+  transcripts: ComparedText[];
+  translations: ComparedText[];
 }
 
 export interface HudState {
@@ -185,6 +206,20 @@ export interface HudState {
   elapsedMs: number;
   sessionRecovered: boolean;
   isVoiceEdit: boolean;
+  micSilent?: boolean;
+}
+
+export interface UpdateInfo {
+  current: string;
+  latest: string | null;
+  newer: boolean;
+  publishedAt: string | null;
+  page: string;
+}
+
+export interface MicTestLevel {
+  dbfs: number;
+  running: boolean;
 }
 
 export interface AudioLevelsPayload {
@@ -209,6 +244,7 @@ export interface AppSnapshot {
   trayActive: boolean;
   modelId: string;
   avgRttMs: number | null;
+  update?: UpdateInfo | null;
 }
 
 export interface SimulateHudParams {

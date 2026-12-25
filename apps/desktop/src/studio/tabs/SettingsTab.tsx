@@ -17,12 +17,14 @@ import {
   Volume2,
 } from 'lucide-react';
 import { HudDesignPicker } from '../../components/HudDesignPicker';
+import { MicTest } from '../../components/MicTest';
 import {
+  checkForUpdatesNow,
   exportPortableConfig,
   getVaultFolderPath,
   importPortableConfig,
   listMicrophones,
-  normalizeConfig,
+  openExternalUrl,
   openVaultFolder,
   setHotkeysSuspended,
 } from '../../lib/tauri';
@@ -33,14 +35,17 @@ import type {
   MicrophoneDevice,
   PillPosition,
   PillSize,
+  UpdateInfo,
   VadMode,
 } from '../../lib/types';
 
 interface SettingsTabProps {
   config: AppConfig;
   microphones: MicrophoneDevice[];
+  update: UpdateInfo | null;
+  onUpdateInfo: (info: UpdateInfo) => void;
   onMicrophonesChange: (mics: MicrophoneDevice[]) => void;
-  onUpdateConfig: (next: AppConfig) => Promise<void>;
+  onUpdateConfig: (next: AppConfig) => Promise<boolean>;
   onToast: (msg: string, kind?: 'info' | 'error') => void;
 }
 
@@ -170,9 +175,75 @@ function formatChordTokens(tokens: Iterable<string>): string {
   return unique.join('+');
 }
 
+/** Recommended order of the app. Figures and dates are in crates/kotha-core/src/translate.rs. */
+const TRANSLATE_MODELS = [
+  'gemma-4-31b-it',
+  'gemma-4-26b-a4b-it',
+  'gemini-3.5-flash-lite',
+  'gemini-3.1-flash-lite',
+  'gemini-4-hydrogen',
+];
+
+function TranslateModelField({
+  config,
+  onUpdateConfig,
+}: Pick<SettingsTabProps, 'config' | 'onUpdateConfig'>) {
+  const saved = config.translateModel ?? '';
+  const [custom, setCustom] = useState(saved !== '' && !TRANSLATE_MODELS.includes(saved));
+  const [draft, setDraft] = useState(saved);
+  const save = (translateModel: string) => void onUpdateConfig({ ...config, translateModel });
+
+  return (
+    <div style={{ marginTop: 12 }}>
+      <div className="switch-row" style={{ marginBottom: 0 }}>
+        <label className="switch-label" htmlFor="translate-model">
+          Translation model
+        </label>
+        <select
+          id="translate-model"
+          className="select"
+          style={{ width: 210 }}
+          value={custom ? 'custom' : saved}
+          onChange={(e) => {
+            setCustom(e.target.value === 'custom');
+            if (e.target.value !== 'custom') save(e.target.value);
+          }}
+        >
+          <option value="">Automatic (Gemma 4 first)</option>
+          {TRANSLATE_MODELS.map((model) => (
+            <option key={model} value={model}>
+              {model}
+            </option>
+          ))}
+          <option value="custom">Other model…</option>
+        </select>
+      </div>
+      {custom && (
+        <input
+          className="input"
+          style={{ marginTop: 8 }}
+          value={draft}
+          placeholder="Model name from AI Studio"
+          aria-label="Name of another translation model"
+          spellCheck={false}
+          onChange={(e) => setDraft(e.target.value)}
+          onBlur={() => save(draft.trim())}
+          onKeyDown={(e) => e.key === 'Enter' && save(draft.trim())}
+        />
+      )}
+      <p className="setting-hint">
+        If a model reaches its limit or is retired, the next one is used. Your own limits are listed at
+        aistudio.google.com/rate-limit.
+      </p>
+    </div>
+  );
+}
+
 export function SettingsTab({
   config,
   microphones,
+  update,
+  onUpdateInfo,
   onMicrophonesChange,
   onUpdateConfig,
   onToast,
@@ -182,16 +253,52 @@ export function SettingsTab({
   >(null);
   const [livePreviewTokens, setLivePreviewTokens] = useState<string>('');
   const [refreshingMics, setRefreshingMics] = useState(false);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [devOpen, setDevOpen] = useState(false);
   const [editingVaultDir, setEditingVaultDir] = useState(false);
   const [vaultDirDraft, setVaultDirDraft] = useState(config.vaultDir ?? '');
-  const [defaultVaultPath, setDefaultVaultPath] = useState('');
+  const [vaultPath, setVaultPath] = useState('');
 
   useEffect(() => {
-    void getVaultFolderPath().then((p) => {
-      if (p) setDefaultVaultPath(p);
-    });
-  }, []);
+    void getVaultFolderPath()
+      .then((p) => {
+        if (p) setVaultPath(p);
+      })
+      .catch(() => undefined);
+  }, [config.vaultDir]);
+
+  // A microphone may have been plugged in since the app started.
+  useEffect(() => {
+    void listMicrophones().then(onMicrophonesChange).catch(() => undefined);
+  }, [onMicrophonesChange]);
+
+  const chosenMic = config.microphoneDevice;
+  const chosenMicMissing =
+    !!chosenMic && microphones.length > 0 && !microphones.some((m) => m.id === chosenMic);
+
+  const handleUpdateCheck = async () => {
+    setCheckingUpdate(true);
+    try {
+      onUpdateInfo(await checkForUpdatesNow());
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
+
+  const saveVaultDir = async (next: string | null) => {
+    if (await onUpdateConfig({ ...config, vaultDir: next })) {
+      setEditingVaultDir(false);
+      onToast(next ? 'New recordings go to this folder' : 'Recordings folder reset');
+    }
+  };
+
+  // Links in a desktop window must be handed to the browser.
+  const openLink = (e: React.MouseEvent<HTMLAnchorElement>) => {
+    e.preventDefault();
+    void openExternalUrl(e.currentTarget.href).catch((err) => onToast(String(err), 'error'));
+  };
 
   const importInputRef = useRef<HTMLInputElement | null>(null);
   const capturedSetRef = useRef<Set<string>>(new Set());
@@ -314,7 +421,7 @@ export function SettingsTab({
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `kotha-config-${new Date().toISOString().slice(0, 10)}.json`;
+      a.download = `justsay-settings-${new Date().toISOString().slice(0, 10)}.json`;
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
@@ -332,12 +439,10 @@ export function SettingsTab({
     if (!file) return;
     try {
       const text = await file.text();
-      const updated = await importPortableConfig(text);
-      await onUpdateConfig(normalizeConfig(updated));
-      onToast('Configuration imported', 'info');
+      if (await onUpdateConfig(await importPortableConfig(text))) onToast('Settings imported');
     } catch (err) {
       onToast(
-        `Invalid config JSON: ${err instanceof Error ? err.message : String(err)}`,
+        `Import failed: ${err instanceof Error ? err.message : String(err)}`,
         'error'
       );
     } finally {
@@ -440,8 +545,19 @@ export function SettingsTab({
             >
               {recordingTarget === 'translate'
                 ? livePreviewTokens || 'Press keys…'
-                : config.translateShortcut ?? 'Left Alt'}
+                : (config.translateShortcut ?? 'Left Alt') || 'Off'}
             </button>
+            {config.translateShortcut !== '' && (
+              <button
+                type="button"
+                className="btn btn-xs btn-ghost"
+                title="Turn the Translate key off, so that Left Alt works normally in other programs"
+                aria-label="Turn the Translate key off"
+                onClick={() => void onUpdateConfig({ ...config, translateShortcut: '' })}
+              >
+                Turn off
+              </button>
+            )}
             {(config.translateShortcut ?? 'Left Alt') !== 'Left Alt' && (
               <button
                 type="button"
@@ -472,22 +588,29 @@ export function SettingsTab({
                 <button
                   type="button"
                   className={`segmented-btn ${config.transcriptionMode === 'SMART' ? 'active' : ''}`}
+                  aria-pressed={config.transcriptionMode === 'SMART'}
                   onClick={() =>
                     void onUpdateConfig({ ...config, transcriptionMode: 'SMART' })
                   }
                 >
-                  Smart Format
+                  Tidy up
                 </button>
                 <button
                   type="button"
                   className={`segmented-btn ${config.transcriptionMode === 'VERBATIM' ? 'active' : ''}`}
+                  aria-pressed={config.transcriptionMode === 'VERBATIM'}
                   onClick={() =>
                     void onUpdateConfig({ ...config, transcriptionMode: 'VERBATIM' })
                   }
                 >
-                  Verbatim
+                  As spoken
                 </button>
               </div>
+              <p className="setting-hint">
+                {config.transcriptionMode === 'SMART'
+                  ? 'Google removes fillers, fixes grammar and follows phrases like “remove that”. It can change your words.'
+                  : 'Your own words, in the language you spoke.'}
+              </p>
             </div>
           </div>
 
@@ -506,6 +629,7 @@ export function SettingsTab({
                 }
               >
                 <option value="">System Default</option>
+                {chosenMicMissing && <option value={chosenMic}>{chosenMic} (not connected)</option>}
                 {microphones
                   .filter((m) => m.id !== 'default')
                   .map((mic) => (
@@ -524,7 +648,61 @@ export function SettingsTab({
                 <RefreshCw size={13} className={refreshingMics ? 'spin' : ''} />
               </button>
             </div>
+            {chosenMicMissing && (
+              <p className="setting-hint">Until it is back, the system default is used.</p>
+            )}
+            <MicTest device={chosenMic} onError={(message) => onToast(message, 'error')} />
           </div>
+
+          <div className="field">
+            <label className="field-label" htmlFor="spoken-languages">
+              Languages you speak
+            </label>
+            <select
+              id="spoken-languages"
+              className="select"
+              value={config.languageCodes.join(',')}
+              onChange={(e) =>
+                void onUpdateConfig({
+                  ...config,
+                  languageCodes: e.target.value ? e.target.value.split(',') : [],
+                })
+              }
+            >
+              <option value="">Detect automatically</option>
+              <option value="bn-BD,en-US">Bangla and English</option>
+              <option value="bn-BD">Bangla only</option>
+              <option value="en-US">English only</option>
+              {!['', 'bn-BD,en-US', 'bn-BD', 'en-US'].includes(config.languageCodes.join(',')) && (
+                <option value={config.languageCodes.join(',')}>{config.languageCodes.join(', ')}</option>
+              )}
+            </select>
+            <p className="setting-hint">
+              If Bangla comes out in another script, choose your languages here.
+            </p>
+          </div>
+        </div>
+
+        <div className="switch-row" style={{ marginTop: 12, marginBottom: 0 }}>
+          <div>
+            <div className="switch-label">Check the whole recording before pasting</div>
+            <p className="setting-hint">
+              The live text is a preview. A second, more careful model writes the final text. When your
+              keys reach Google's limit for it, the live text is used until the limit resets.
+            </p>
+          </div>
+          <button
+            type="button"
+            className={`switch ${config.finalPassEnabled !== false ? 'on' : ''}`}
+            role="switch"
+            aria-checked={config.finalPassEnabled !== false}
+            aria-label="Check the whole recording before pasting"
+            onClick={() =>
+              void onUpdateConfig({ ...config, finalPassEnabled: config.finalPassEnabled === false })
+            }
+          >
+            <span className="switch-thumb" />
+          </button>
         </div>
       </section>
 
@@ -559,6 +737,7 @@ export function SettingsTab({
             <option value="Chinese">Chinese</option>
           </select>
         </div>
+        <TranslateModelField config={config} onUpdateConfig={onUpdateConfig} />
       </section>
 
       {/* Audio Vault Storage Folder */}
@@ -571,16 +750,16 @@ export function SettingsTab({
             </div>
             <span
               style={{
-                fontSize: 11.5,
+                fontSize: 12,
                 color: 'var(--ink-tertiary)',
                 fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
                 overflow: 'hidden',
                 textOverflow: 'ellipsis',
                 whiteSpace: 'nowrap',
               }}
-              title={config.vaultDir || defaultVaultPath}
+              title={vaultPath}
             >
-              {config.vaultDir || defaultVaultPath || 'Default app data folder'}
+              {vaultPath || 'Default app data folder'}
             </span>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
@@ -588,7 +767,7 @@ export function SettingsTab({
               type="button"
               className="btn btn-sm"
               onClick={() => {
-                setVaultDirDraft(config.vaultDir ?? defaultVaultPath);
+                setVaultDirDraft(config.vaultDir ?? '');
                 setEditingVaultDir((v) => !v);
               }}
             >
@@ -597,7 +776,7 @@ export function SettingsTab({
             <button
               type="button"
               className="btn btn-sm"
-              onClick={() => void openVaultFolder()}
+              onClick={() => void openVaultFolder().catch((err) => onToast(String(err), 'error'))}
             >
               <FolderOpen size={13} />
               Open
@@ -606,6 +785,11 @@ export function SettingsTab({
         </div>
 
         {editingVaultDir && (
+          <p className="field-help" style={{ margin: '0 0 8px' }}>
+            For new recordings. Older ones stay where they are and still play here.
+          </p>
+        )}
+        {editingVaultDir && (
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <input
               type="text"
@@ -613,17 +797,16 @@ export function SettingsTab({
               style={{ flex: 1, fontSize: 12.5, fontFamily: 'ui-monospace, monospace' }}
               value={vaultDirDraft}
               placeholder="C:\Users\You\Documents\JustsayVault"
+              aria-label="Folder for new recordings"
               onChange={(e) => setVaultDirDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') void saveVaultDir(vaultDirDraft.trim() || null);
+              }}
             />
             <button
               type="button"
               className="btn btn-sm btn-primary"
-              onClick={() => {
-                const nextPath = vaultDirDraft.trim() || null;
-                void onUpdateConfig({ ...config, vaultDir: nextPath });
-                setEditingVaultDir(false);
-                onToast(nextPath ? 'Vault folder updated' : 'Vault folder reset to default');
-              }}
+              onClick={() => void saveVaultDir(vaultDirDraft.trim() || null)}
             >
               Save
             </button>
@@ -632,12 +815,8 @@ export function SettingsTab({
                 type="button"
                 className="btn btn-sm btn-ghost"
                 title="Reset to default folder"
-                onClick={() => {
-                  void onUpdateConfig({ ...config, vaultDir: null });
-                  setVaultDirDraft(defaultVaultPath);
-                  setEditingVaultDir(false);
-                  onToast('Vault folder reset to default');
-                }}
+                aria-label="Reset to default folder"
+                onClick={() => void saveVaultDir(null)}
               >
                 <RotateCcw size={12} />
               </button>
@@ -663,6 +842,7 @@ export function SettingsTab({
                   key={sz.value}
                   type="button"
                   className={`segmented-btn ${config.pillSize === sz.value ? 'active' : ''}`}
+                  aria-pressed={config.pillSize === sz.value}
                   onClick={() => void onUpdateConfig({ ...config, pillSize: sz.value })}
                 >
                   {sz.label}
@@ -682,6 +862,7 @@ export function SettingsTab({
                   key={pos.value}
                   type="button"
                   className={`segmented-btn ${config.pillPosition === pos.value ? 'active' : ''}`}
+                  aria-pressed={config.pillPosition === pos.value}
                   onClick={() => void onUpdateConfig({ ...config, pillPosition: pos.value })}
                 >
                   {pos.label}
@@ -695,6 +876,48 @@ export function SettingsTab({
           value={config.hudStyle}
           onSelect={(hudStyle) => void onUpdateConfig({ ...config, hudStyle })}
         />
+
+        <div className="switch-row" style={{ marginTop: 12 }}>
+          <div>
+            <div className="switch-label">Bend the desktop behind the pill</div>
+            <p className="setting-hint">
+              Copies the small area behind the pill to draw the glass. It stays in memory and is never
+              saved or sent. While this is on, the pill is missing from screenshots and recordings.
+            </p>
+          </div>
+          <button
+            type="button"
+            className={`switch ${config.liveGlass !== false ? 'on' : ''}`}
+            role="switch"
+            aria-checked={config.liveGlass !== false}
+            aria-label="Bend the desktop behind the pill"
+            onClick={() => void onUpdateConfig({ ...config, liveGlass: config.liveGlass === false })}
+          >
+            <span className="switch-thumb" />
+          </button>
+        </div>
+
+        <div className="switch-row" style={{ marginTop: 12 }}>
+          <label className="switch-label" htmlFor="pill-motion">
+            Pill movement
+          </label>
+          <select
+            id="pill-motion"
+            className="select"
+            style={{ width: 170 }}
+            value={config.pillMotion ?? 'auto'}
+            onChange={(e) =>
+              void onUpdateConfig({
+                ...config,
+                pillMotion: e.target.value as AppConfig['pillMotion'],
+              })
+            }
+          >
+            <option value="auto">Follow Windows</option>
+            <option value="always">Liquid</option>
+            <option value="calm">Calm</option>
+          </select>
+        </div>
 
         <div className="switch-row" style={{ marginTop: 12 }}>
           <div className="switch-label">Keep idle pill docked</div>
@@ -728,6 +951,7 @@ export function SettingsTab({
                     key={t}
                     type="button"
                     className={`segmented-btn ${config.theme === t ? 'active' : ''}`}
+                    aria-pressed={config.theme === t}
                     onClick={() => void onUpdateConfig({ ...config, theme: t })}
                   >
                     {t[0].toUpperCase() + t.slice(1)}
@@ -853,6 +1077,60 @@ export function SettingsTab({
         </div>
       </section>
 
+      <section className="card card-compact">
+        <div className="switch-row">
+          <div>
+            <div className="switch-label">Tell me about new versions</div>
+            <p className="setting-hint">
+              Asks GitHub twice a day. You download and install a new version yourself.
+            </p>
+          </div>
+          <button
+            type="button"
+            className={`switch ${config.checkForUpdates !== false ? 'on' : ''}`}
+            role="switch"
+            aria-checked={config.checkForUpdates !== false}
+            aria-label="Tell me about new versions"
+            onClick={() =>
+              void onUpdateConfig({ ...config, checkForUpdates: config.checkForUpdates === false })
+            }
+          >
+            <span className="switch-thumb" />
+          </button>
+        </div>
+        <div className="switch-row" style={{ marginBottom: 0 }}>
+          <span className="switch-label" role="status">
+            {update?.newer
+              ? `Version ${update.latest} is ready to download`
+              : update
+                ? `You have the newest version (${update.current})`
+                : `This is version ${__APP_VERSION__}`}
+          </span>
+          {update?.newer ? (
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              onClick={() =>
+                void openExternalUrl(update.page).catch((err) => onToast(String(err), 'error'))
+              }
+            >
+              <ExternalLink size={13} />
+              Download page
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={checkingUpdate}
+              onClick={() => void handleUpdateCheck()}
+            >
+              <RefreshCw size={13} className={checkingUpdate ? 'spin' : ''} />
+              Check now
+            </button>
+          )}
+        </div>
+      </section>
+
       {/* Collapsible Developer Section */}
       <section className="card card-compact">
         <button
@@ -891,6 +1169,7 @@ export function SettingsTab({
                     key={item.value}
                     type="button"
                     className={`segmented-btn ${config.liveTypingMode === item.value ? 'active' : ''}`}
+                    aria-pressed={config.liveTypingMode === item.value}
                     onClick={() =>
                       void onUpdateConfig({ ...config, liveTypingMode: item.value })
                     }
@@ -917,6 +1196,7 @@ export function SettingsTab({
                     key={item.value}
                     type="button"
                     className={`segmented-btn ${config.vadMode === item.value ? 'active' : ''}`}
+                    aria-pressed={config.vadMode === item.value}
                     onClick={() => void onUpdateConfig({ ...config, vadMode: item.value })}
                   >
                     {item.label}
@@ -934,7 +1214,7 @@ export function SettingsTab({
           <div>
             <div className="about-app-row">
               <span className="about-app-name">Justsay</span>
-              <span className="brand-version">v2.4</span>
+              <span className="brand-version">v{__APP_VERSION__}</span>
             </div>
             <div className="about-author">
               by <strong>Sakibul Hasan Sakib</strong>
@@ -946,6 +1226,7 @@ export function SettingsTab({
         <div className="about-links">
           <a
             href="mailto:realsakibulhasan@gmail.com"
+            onClick={openLink}
             className="about-link"
           >
             <Mail size={13} strokeWidth={1.9} />
@@ -953,8 +1234,7 @@ export function SettingsTab({
           </a>
           <a
             href="https://developer.sakibulhasan.bd"
-            target="_blank"
-            rel="noreferrer"
+            onClick={openLink}
             className="about-link"
           >
             <Globe size={13} strokeWidth={1.9} />
@@ -963,8 +1243,7 @@ export function SettingsTab({
           </a>
           <a
             href="https://www.linkedin.com/in/sakibulhasanbd"
-            target="_blank"
-            rel="noreferrer"
+            onClick={openLink}
             className="about-link"
           >
             <ExternalLink size={13} strokeWidth={1.9} />
@@ -972,8 +1251,7 @@ export function SettingsTab({
           </a>
           <a
             href="https://github.com/toolatebysakib/Justsay"
-            target="_blank"
-            rel="noreferrer"
+            onClick={openLink}
             className="about-link"
           >
             <Code2 size={13} strokeWidth={1.9} />

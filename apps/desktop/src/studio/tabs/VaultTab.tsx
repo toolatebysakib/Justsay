@@ -1,6 +1,14 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type Dispatch,
+  type SetStateAction,
+} from 'react';
 import {
   Check,
+  Columns2,
   Copy,
   FolderOpen,
   Pause,
@@ -10,8 +18,10 @@ import {
   Trash2,
   Volume2,
 } from 'lucide-react';
+import { ConfirmButton } from '../../components/ConfirmButton';
 import { formatRelativeTime, formatTimerMmSs } from '../../lib/format';
 import {
+  compareVaultEntry,
   copyToClipboard,
   deleteVaultEntry,
   getAppIconsMap,
@@ -19,15 +29,33 @@ import {
   retranscribeVaultEntry,
   revealVaultEntryInExplorer,
 } from '../../lib/tauri';
-import type { VaultEntry } from '../../lib/types';
+import { buildVaultExport, downloadTextFile, type VaultExportFormat } from '../../lib/vaultExport';
+import type { ComparedText, VaultComparison, VaultEntry } from '../../lib/types';
 
 interface VaultTabProps {
   vault: VaultEntry[];
-  onVaultChange: (next: VaultEntry[]) => void;
+  onVaultChange: Dispatch<SetStateAction<VaultEntry[]>>;
   onToast: (msg: string, kind?: 'info' | 'error') => void;
 }
 
-type VaultFilter = 'all' | 'bangla' | 'english' | 'recovered' | 'copied';
+type VaultFilter = 'all' | 'bangla' | 'english' | 'recovered' | 'copied' | 'no_text';
+
+const PAGE_SIZE = 60;
+
+const EXPORT_TYPES: Record<VaultExportFormat, string> = {
+  txt: 'text/plain',
+  csv: 'text/csv',
+  json: 'application/json',
+};
+
+/** Explains a recording that did not end up as text in the target app. */
+function problemLabel(entry: VaultEntry): string | null {
+  if (entry.insertionStatus === 'Failed') return 'Not pasted';
+  if (entry.transcript.trim()) return null;
+  if (entry.insertionStatus === 'Recovered') return 'Interrupted recording';
+  if (entry.insertionStatus === 'NotTranscribed') return 'Not transcribed';
+  return 'No text';
+}
 
 function normalizeProcessIconKey(targetApp: string | null): string | null {
   if (!targetApp) return null;
@@ -174,13 +202,55 @@ function highlightMatch(text: string, query: string) {
   );
 }
 
+function ComparedColumn({ item }: { item: ComparedText }) {
+  return (
+    <div className="compare-column">
+      <h4>
+        {item.name} <span>{(item.elapsedMs / 1000).toFixed(1)} s</span>
+      </h4>
+      <p className={item.error ? 'compare-error' : ''}>{item.error ?? (item.text || 'No text')}</p>
+    </div>
+  );
+}
+
+function Comparison({ result }: { result: VaultComparison | null }) {
+  if (!result) {
+    return (
+      <p className="setting-hint" role="status">
+        Running this recording through the old and the new method…
+      </p>
+    );
+  }
+  return (
+    <div className="compare" role="region" aria-label="Comparison with version 2.4.0">
+      <div className="compare-row">
+        {result.transcripts.map((item) => (
+          <ComparedColumn key={item.name} item={item} />
+        ))}
+      </div>
+      {result.translations.length > 0 && (
+        <div className="compare-row">
+          {result.translations.map((item) => (
+            <ComparedColumn key={item.name} item={item} />
+          ))}
+        </div>
+      )}
+      <p className="setting-hint">The saved transcript was not changed.</p>
+    </div>
+  );
+}
+
 export function VaultTab({ vault, onVaultChange, onToast }: VaultTabProps) {
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<VaultFilter>('all');
+  const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
   const [playingId, setPlayingId] = useState<string | null>(null);
   const [loadingAudioId, setLoadingAudioId] = useState<string | null>(null);
   const [retranscribingId, setRetranscribingId] = useState<string | null>(null);
+  const [comparison, setComparison] = useState<{ id: string; result: VaultComparison | null } | null>(
+    null
+  );
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [appIconsMap, setAppIconsMap] = useState<Record<string, string>>({});
@@ -230,6 +300,9 @@ export function VaultTab({ vault, onVaultChange, onToast }: VaultTabProps) {
       if (filter === 'copied' && !entry.insertionStatus.toLowerCase().includes('cop')) {
         return false;
       }
+      if (filter === 'no_text' && entry.transcript.trim()) {
+        return false;
+      }
       if (!q) return true;
       return (
         entry.transcript.toLowerCase().includes(q) ||
@@ -238,6 +311,20 @@ export function VaultTab({ vault, onVaultChange, onToast }: VaultTabProps) {
       );
     });
   }, [vault, query, filter]);
+
+  useEffect(() => setVisibleCount(PAGE_SIZE), [query, filter]);
+
+  const exportable = filtered.filter((entry) => entry.transcript.trim());
+
+  const handleExport = (format: VaultExportFormat) => {
+    const day = new Date().toISOString().slice(0, 10);
+    downloadTextFile(
+      `justsay-transcripts-${day}.${format}`,
+      buildVaultExport(exportable, format),
+      EXPORT_TYPES[format]
+    );
+    onToast(`Exported ${exportable.length} transcript${exportable.length === 1 ? '' : 's'}`);
+  };
 
   const handleTogglePlay = async (entry: VaultEntry) => {
     if (playingId === entry.id && audioRef.current) {
@@ -314,7 +401,12 @@ export function VaultTab({ vault, onVaultChange, onToast }: VaultTabProps) {
   };
 
   const handleCopy = async (entry: VaultEntry) => {
-    await copyToClipboard(entry.transcript);
+    try {
+      await copyToClipboard(entry.transcript);
+    } catch (err) {
+      onToast(`Copy failed: ${err instanceof Error ? err.message : String(err)}`, 'error');
+      return;
+    }
     setCopiedId(entry.id);
     window.setTimeout(() => setCopiedId((cur) => (cur === entry.id ? null : cur)), 1600);
   };
@@ -323,7 +415,9 @@ export function VaultTab({ vault, onVaultChange, onToast }: VaultTabProps) {
     setRetranscribingId(entry.id);
     try {
       const updated = await retranscribeVaultEntry(entry.id);
-      onVaultChange(vault.map((v) => (v.id === entry.id ? updated : v)));
+      onVaultChange((prev) => prev.map((v) => (v.id === entry.id ? updated : v)));
+      if (updated.transcript.trim()) onToast('Transcript updated');
+      else onToast('No speech found in this recording', 'error');
     } catch (err) {
       onToast(
         `Re-transcribe failed: ${err instanceof Error ? err.message : String(err)}`,
@@ -331,6 +425,21 @@ export function VaultTab({ vault, onVaultChange, onToast }: VaultTabProps) {
       );
     } finally {
       setRetranscribingId(null);
+    }
+  };
+
+  const handleCompare = async (entry: VaultEntry) => {
+    if (comparison?.id === entry.id) {
+      if (comparison.result) setComparison(null);
+      return;
+    }
+    setComparison({ id: entry.id, result: null });
+    try {
+      const result = await compareVaultEntry(entry.id, true);
+      setComparison((cur) => (cur?.id === entry.id ? { id: entry.id, result } : cur));
+    } catch (err) {
+      setComparison((cur) => (cur?.id === entry.id ? null : cur));
+      onToast(`Comparison failed: ${err instanceof Error ? err.message : String(err)}`, 'error');
     }
   };
 
@@ -347,7 +456,7 @@ export function VaultTab({ vault, onVaultChange, onToast }: VaultTabProps) {
         URL.revokeObjectURL(cached);
         audioCacheRef.current.delete(entry.id);
       }
-      onVaultChange(vault.filter((v) => v.id !== entry.id));
+      onVaultChange((prev) => prev.filter((v) => v.id !== entry.id));
     } catch (err) {
       onToast(
         `Delete failed: ${err instanceof Error ? err.message : String(err)}`,
@@ -366,6 +475,21 @@ export function VaultTab({ vault, onVaultChange, onToast }: VaultTabProps) {
     <div className="studio-container">
       <div className="page-header">
         <h1 className="page-title">Audio Vault</h1>
+        <select
+          className="select export-select"
+          value=""
+          disabled={exportable.length === 0}
+          aria-label={`Export ${exportable.length} shown transcripts`}
+          title="Exports the transcripts shown below. Audio files stay in the recordings folder."
+          onChange={(e) => handleExport(e.target.value as VaultExportFormat)}
+        >
+          <option value="" disabled>
+            Export {exportable.length} as…
+          </option>
+          <option value="txt">Text (.txt)</option>
+          <option value="csv">Spreadsheet (.csv)</option>
+          <option value="json">JSON (.json)</option>
+        </select>
       </div>
 
       {/* Search & Filter Toolbar */}
@@ -390,12 +514,14 @@ export function VaultTab({ vault, onVaultChange, onToast }: VaultTabProps) {
               ['english', 'English'],
               ['recovered', 'Recovered'],
               ['copied', 'Copied'],
+              ['no_text', 'No text'],
             ] as [VaultFilter, string][]
           ).map(([id, label]) => (
             <button
               key={id}
               type="button"
               className={`segmented-btn ${filter === id ? 'active' : ''}`}
+              aria-pressed={filter === id}
               onClick={() => setFilter(id)}
             >
               {label}
@@ -408,11 +534,33 @@ export function VaultTab({ vault, onVaultChange, onToast }: VaultTabProps) {
       {filtered.length === 0 ? (
         <div className="card" style={{ textAlign: 'center', padding: '36px 20px' }}>
           <Volume2 size={24} strokeWidth={1.7} color="var(--ink-tertiary)" style={{ marginBottom: 8 }} />
-          <div style={{ fontWeight: 600, fontSize: 14 }}>No recordings yet</div>
+          {vault.length === 0 ? (
+            <>
+              <div className="empty-title">No recordings yet</div>
+              <p className="empty-text">Hold your push-to-talk key and speak. Every dictation is listed here.</p>
+            </>
+          ) : (
+            <>
+              <div className="empty-title">Nothing matches</div>
+              <p className="empty-text">
+                {vault.length} recording{vault.length === 1 ? '' : 's'} hidden by the search or filter.
+              </p>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => {
+                  setQuery('');
+                  setFilter('all');
+                }}
+              >
+                Show all
+              </button>
+            </>
+          )}
         </div>
       ) : (
         <div className="vault-list">
-          {filtered.map((entry) => {
+          {filtered.slice(0, visibleCount).map((entry) => {
             const isPlaying = playingId === entry.id;
             const isLoadingAudio = loadingAudioId === entry.id;
             const prog = progressById[entry.id];
@@ -420,6 +568,8 @@ export function VaultTab({ vault, onVaultChange, onToast }: VaultTabProps) {
             const currentMs = prog?.currentMs || 0;
             const pct = Math.min(100, Math.round((currentMs / Math.max(1, totalMs)) * 100));
             const isExpanded = Boolean(expandedIds[entry.id]);
+            const problem = problemLabel(entry);
+            const hasText = Boolean(entry.transcript.trim());
 
             return (
               <article key={entry.id} className="vault-card compact-vault-card">
@@ -427,8 +577,9 @@ export function VaultTab({ vault, onVaultChange, onToast }: VaultTabProps) {
                   <div className="vault-badges">
                     <TargetAppIcon entry={entry} iconMap={appIconsMap} />
                     <span className="vault-mode-chip">
-                      {entry.mode === 'SMART' ? 'Smart' : 'Verbatim'}
+                      {entry.mode === 'SMART' ? 'Tidied up' : 'As spoken'}
                     </span>
+                    {problem && <span className="badge badge-amber">{problem}</span>}
                   </div>
 
                   <span className="vault-time" title={entry.createdAt}>
@@ -436,13 +587,24 @@ export function VaultTab({ vault, onVaultChange, onToast }: VaultTabProps) {
                   </span>
                 </div>
 
-                <p
-                  className={`vault-transcript ${isExpanded ? 'expanded' : 'clamped'}`}
-                  onClick={() => toggleExpand(entry.id)}
-                  title={isExpanded ? 'Click to collapse' : 'Click to expand full text'}
-                >
-                  {highlightMatch(entry.transcript, query)}
-                </p>
+                {hasText ? (
+                  <button
+                    type="button"
+                    className={`vault-transcript ${isExpanded ? 'expanded' : 'clamped'}`}
+                    aria-expanded={isExpanded}
+                    onClick={() => {
+                      // Selecting text to copy a part of it is not a click.
+                      if (!window.getSelection()?.toString()) toggleExpand(entry.id);
+                    }}
+                    title={isExpanded ? 'Click to collapse' : 'Click to expand full text'}
+                  >
+                    {highlightMatch(entry.transcript, query)}
+                  </button>
+                ) : (
+                  <p className="vault-no-text">
+                    The audio is saved. Press Re-transcribe to turn it into text.
+                  </p>
+                )}
 
                 <div className="vault-player-row">
                   <div className="wav-player">
@@ -469,6 +631,15 @@ export function VaultTab({ vault, onVaultChange, onToast }: VaultTabProps) {
                       aria-valuemin={0}
                       aria-valuemax={100}
                       aria-valuenow={pct}
+                      aria-valuetext={`${formatTimerMmSs(currentMs)} of ${formatTimerMmSs(totalMs)}`}
+                      aria-disabled={!isPlaying}
+                      tabIndex={isPlaying ? 0 : -1}
+                      onKeyDown={(e) => {
+                        const step = e.key === 'ArrowRight' ? 0.05 : e.key === 'ArrowLeft' ? -0.05 : 0;
+                        if (!step) return;
+                        e.preventDefault();
+                        handleScrub(entry, currentMs / Math.max(1, totalMs) + step);
+                      }}
                       onClick={(e) => {
                         const rect = e.currentTarget.getBoundingClientRect();
                         const ratio = (e.clientX - rect.left) / Math.max(1, rect.width);
@@ -488,6 +659,7 @@ export function VaultTab({ vault, onVaultChange, onToast }: VaultTabProps) {
                       type="button"
                       className="btn btn-icon"
                       onClick={() => void handleCopy(entry)}
+                      disabled={!hasText}
                       title="Copy transcript"
                       aria-label="Copy transcript"
                     >
@@ -501,7 +673,11 @@ export function VaultTab({ vault, onVaultChange, onToast }: VaultTabProps) {
                     <button
                       type="button"
                       className="btn btn-icon"
-                      onClick={() => void revealVaultEntryInExplorer(entry.id)}
+                      onClick={() =>
+                        void revealVaultEntryInExplorer(entry.id).catch((err) =>
+                          onToast(String(err), 'error')
+                        )
+                      }
                       title="Show in Explorer"
                       aria-label="Show in Explorer"
                     >
@@ -525,19 +701,40 @@ export function VaultTab({ vault, onVaultChange, onToast }: VaultTabProps) {
 
                     <button
                       type="button"
+                      className="btn btn-icon"
+                      onClick={() => void handleCompare(entry)}
+                      disabled={comparison !== null && comparison.result === null}
+                      aria-expanded={comparison?.id === entry.id}
+                      title="Compare with version 2.4.0. Uses up to 4 requests of your keys."
+                      aria-label="Compare with version 2.4.0"
+                    >
+                      <Columns2 size={14} strokeWidth={1.85} />
+                    </button>
+
+                    <ConfirmButton
+                      label="recording"
+                      confirmText="Delete"
                       className="btn btn-icon btn-icon-danger"
-                      onClick={() => void handleDelete(entry)}
                       disabled={deletingId === entry.id}
-                      title="Delete"
-                      aria-label="Delete"
+                      onConfirm={() => void handleDelete(entry)}
                     >
                       <Trash2 size={14} strokeWidth={1.85} />
-                    </button>
+                    </ConfirmButton>
                   </div>
                 </div>
+                {comparison?.id === entry.id && <Comparison result={comparison.result} />}
               </article>
             );
           })}
+          {filtered.length > visibleCount && (
+            <button
+              type="button"
+              className="btn"
+              onClick={() => setVisibleCount((n) => n + PAGE_SIZE)}
+            >
+              Show {Math.min(PAGE_SIZE, filtered.length - visibleCount)} more of {filtered.length}
+            </button>
+          )}
         </div>
       )}
     </div>

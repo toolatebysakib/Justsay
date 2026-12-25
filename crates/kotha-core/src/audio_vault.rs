@@ -3,9 +3,15 @@ use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 use crate::error::{KothaError, Result};
 use crate::protocol::{TranscriptionMode, TARGET_CHANNELS, TARGET_SAMPLE_RATE_HZ};
+use crate::storage;
+
+const WAV_HEADER_BYTES: u64 = 44;
+/// Recordings shorter than this are treated as accidental key taps, not speech.
+pub const MIN_KEPT_RECORDING_MS: u64 = 200;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -25,6 +31,9 @@ pub struct VaultEntry {
     pub api_key_slot: Option<usize>,
     pub session_recovered: bool,
     pub word_count: usize,
+    /// The language of the Translate key, so that a second try translates as well.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub translate_to: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -304,39 +313,118 @@ pub fn compute_pcm_levels(samples: &[i16], bands: usize) -> (f32, Vec<f32>) {
 #[derive(Debug, Clone)]
 pub struct AudioVault {
     root_dir: PathBuf,
+    /// Folder chosen in Settings for new recordings; `None` uses `<root>/recordings`.
+    custom_dir: Arc<RwLock<Option<PathBuf>>>,
+    /// Serializes every read-modify-write of `vault.json`. Without it, a dictation that
+    /// finishes while another entry is being re-transcribed can erase one of the two.
+    index_lock: Arc<Mutex<()>>,
 }
 
 impl AudioVault {
     pub fn new(root_dir: PathBuf) -> Result<Self> {
         std::fs::create_dir_all(root_dir.join("recordings"))?;
-        Ok(Self { root_dir })
+        Ok(Self {
+            root_dir,
+            custom_dir: Arc::new(RwLock::new(None)),
+            index_lock: Arc::new(Mutex::new(())),
+        })
+    }
+
+    fn default_recordings_dir(&self) -> PathBuf {
+        self.root_dir.join("recordings")
+    }
+
+    /// Chooses where new recordings are written. Older recordings stay where they are and
+    /// remain playable. Returns an error, and changes nothing, if the folder is not writable.
+    pub fn set_custom_dir(&self, dir: Option<&Path>) -> Result<()> {
+        if let Some(dir) = dir {
+            if !dir.is_absolute() {
+                return Err(KothaError::AudioVault(
+                    "Use a full folder path, for example D:\\Recordings".into(),
+                ));
+            }
+            std::fs::create_dir_all(dir)?;
+            let probe = dir.join(format!(".justsay-{}.tmp", uuid::Uuid::new_v4()));
+            std::fs::write(&probe, b"")?;
+            let _ = std::fs::remove_file(&probe);
+        }
+        let mut current = self.custom_dir.write().unwrap_or_else(|e| e.into_inner());
+        *current = dir.map(Path::to_path_buf);
+        Ok(())
     }
 
     pub fn recordings_dir(&self) -> PathBuf {
-        self.root_dir.join("recordings")
+        self.custom_dir
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .unwrap_or_else(|| self.default_recordings_dir())
     }
 
     fn index_path(&self) -> PathBuf {
         self.root_dir.join("vault.json")
     }
 
+    fn lock_index(&self) -> MutexGuard<'_, ()> {
+        self.index_lock.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn allocate_recording_path(&self, id: &str) -> (String, PathBuf) {
         let filename = format!("{id}.wav");
-        let path = self.recordings_dir().join(&filename);
-        (filename, path)
+        let dir = self.recordings_dir();
+        // A removed USB drive or deleted folder must not stop dictation.
+        let dir = if std::fs::create_dir_all(&dir).is_ok() {
+            dir
+        } else {
+            self.default_recordings_dir()
+        };
+        let path = dir.join(&filename);
+        (self.stored_name(&path, filename), path)
+    }
+
+    /// What `VaultEntry::wav_filename` holds: a bare name inside the default folder, or a full
+    /// path elsewhere, so recordings stay reachable when the chosen folder changes again.
+    fn stored_name(&self, path: &Path, filename: String) -> String {
+        if path.parent() == Some(self.default_recordings_dir().as_path()) {
+            filename
+        } else {
+            path.to_string_lossy().into_owned()
+        }
     }
 
     pub fn wav_path(&self, wav_filename: &str) -> PathBuf {
-        self.recordings_dir().join(wav_filename)
+        // Joining a full path replaces the folder, so both stored forms work here.
+        self.default_recordings_dir().join(wav_filename)
     }
 
     pub fn list_entries(&self) -> Result<Vec<VaultEntry>> {
+        let _guard = self.lock_index();
+        self.read_index()
+    }
+
+    fn read_index(&self) -> Result<Vec<VaultEntry>> {
         let path = self.index_path();
         if !path.exists() {
             return Ok(Vec::new());
         }
-        let raw = std::fs::read_to_string(path)?;
-        let mut idx: VaultIndex = serde_json::from_str(&raw)?;
+        let raw = storage::read_text(&path)?;
+        let mut idx: VaultIndex = match serde_json::from_str(&raw) {
+            Ok(idx) => idx,
+            Err(e) => {
+                // One bad entry must not hide the transcripts of all the others.
+                if let Some(entries) = readable_entries(&raw) {
+                    tracing::warn!("Some Audio Vault entries are unreadable ({e})");
+                    storage::backup_damaged(&path)
+                        .ok_or_else(|| KothaError::AudioVault("Could not back up the index".into()))?;
+                    self.save_entries(&entries)?;
+                    return Ok(entries);
+                }
+                // The WAV files are intact, and `recover_orphans` lists them again.
+                tracing::warn!("Audio Vault index is unreadable ({e})");
+                storage::set_aside_corrupt(&path);
+                return Ok(Vec::new());
+            }
+        };
         idx.entries.sort_by(|a, b| b.created_at.cmp(&a.created_at));
         Ok(idx.entries)
     }
@@ -346,12 +434,12 @@ impl AudioVault {
             entries: entries.to_vec(),
         };
         let raw = serde_json::to_string_pretty(&idx)?;
-        std::fs::write(self.index_path(), raw)?;
-        Ok(())
+        storage::write_atomic(&self.index_path(), raw.as_bytes())
     }
 
     pub fn upsert_entry(&self, entry: VaultEntry) -> Result<()> {
-        let mut entries = self.list_entries()?;
+        let _guard = self.lock_index();
+        let mut entries = self.read_index()?;
         if let Some(existing) = entries.iter_mut().find(|e| e.id == entry.id) {
             *existing = entry;
         } else {
@@ -365,53 +453,140 @@ impl AudioVault {
         Ok(entries.into_iter().find(|e| e.id == id))
     }
 
-    pub fn delete_entry(&self, id: &str) -> Result<bool> {
-        let mut entries = self.list_entries()?;
-        let mut removed_wav = None;
-        entries.retain(|e| {
-            if e.id == id {
-                removed_wav = Some(e.wav_filename.clone());
-                false
-            } else {
-                true
-            }
-        });
-        if let Some(wav) = removed_wav {
-            let p = self.wav_path(&wav);
-            if p.exists() {
-                let _ = std::fs::remove_file(p);
-            }
-            self.save_entries(&entries)?;
-            Ok(true)
-        } else {
-            Ok(false)
+    /// Removes the audio file first. If it cannot be removed the entry stays listed, so the
+    /// app never claims a recording is gone while the audio is still on disk.
+    fn remove_audio(&self, wav_filename: &str) -> Result<()> {
+        match std::fs::remove_file(self.wav_path(wav_filename)) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.into()),
         }
+    }
+
+    pub fn delete_entry(&self, id: &str) -> Result<bool> {
+        let _guard = self.lock_index();
+        let mut entries = self.read_index()?;
+        let Some(pos) = entries.iter().position(|e| e.id == id) else {
+            return Ok(false);
+        };
+        self.remove_audio(&entries[pos].wav_filename)?;
+        entries.remove(pos);
+        self.save_entries(&entries)?;
+        Ok(true)
     }
 
     pub fn prune_older_than_days(&self, retention_days: u32) -> Result<usize> {
         if retention_days == 0 {
             return Ok(0);
         }
+        let _guard = self.lock_index();
         let cutoff = Utc::now() - Duration::days(retention_days as i64);
-        let mut entries = self.list_entries()?;
+        let mut entries = self.read_index()?;
         let before = entries.len();
-        entries.retain(|e| {
-            if e.created_at < cutoff {
-                let p = self.wav_path(&e.wav_filename);
-                if p.exists() {
-                    let _ = std::fs::remove_file(p);
-                }
-                false
-            } else {
-                true
-            }
-        });
+        entries.retain(|e| e.created_at >= cutoff || self.remove_audio(&e.wav_filename).is_err());
         let removed = before - entries.len();
         if removed > 0 {
             self.save_entries(&entries)?;
         }
         Ok(removed)
     }
+
+    /// Lists recordings that were written to disk but never reached the index because the app
+    /// crashed, the PC lost power, or the index was damaged. Call once at startup, before any
+    /// dictation starts. Only files named the way Justsay names them (a UUID) are considered.
+    pub fn recover_orphans(&self) -> Result<usize> {
+        let _guard = self.lock_index();
+        let mut entries = self.read_index()?;
+        let known: std::collections::HashSet<String> =
+            entries.iter().map(|e| e.id.clone()).collect();
+
+        let mut dirs = vec![self.default_recordings_dir()];
+        let current = self.recordings_dir();
+        if current != dirs[0] {
+            dirs.push(current);
+        }
+
+        let mut recovered = 0;
+        for dir in dirs {
+            let Ok(files) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for file in files.flatten() {
+                let path = file.path();
+                let name = file.file_name().to_string_lossy().to_string();
+                let Some(id) = name.strip_suffix(".wav") else {
+                    continue;
+                };
+                if uuid::Uuid::parse_str(id).is_err() || known.contains(id) {
+                    continue;
+                }
+                match recover_wav(&path) {
+                    Ok(Some((created_at, duration_ms, rms_dbfs))) => {
+                        entries.push(VaultEntry {
+                            id: id.to_string(),
+                            created_at,
+                            wav_filename: self.stored_name(&path, name.clone()),
+                            duration_ms,
+                            rms_dbfs,
+                            transcript: String::new(),
+                            detected_language: None,
+                            mode: TranscriptionMode::Smart,
+                            target_app: None,
+                            target_app_icon: None,
+                            insertion_status: "Recovered".into(),
+                            api_key_slot: None,
+                            session_recovered: true,
+                            word_count: 0,
+                            translate_to: None,
+                        });
+                        recovered += 1;
+                    }
+                    Ok(None) => {
+                        let _ = std::fs::remove_file(&path);
+                    }
+                    Err(e) => tracing::warn!("Could not recover {}: {e}", path.display()),
+                }
+            }
+        }
+        if recovered > 0 {
+            entries.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+            self.save_entries(&entries)?;
+        }
+        Ok(recovered)
+    }
+}
+
+fn readable_entries(raw: &str) -> Option<Vec<VaultEntry>> {
+    let index: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let mut entries: Vec<VaultEntry> = index
+        .get("entries")?
+        .as_array()?
+        .iter()
+        .filter_map(|e| serde_json::from_value(e.clone()).ok())
+        .collect();
+    entries.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+    Some(entries)
+}
+
+/// Repairs the length fields of a recording whose header was not finalized, then measures it.
+/// Returns `None` when the file holds no usable audio.
+fn recover_wav(path: &Path) -> Result<Option<(DateTime<Utc>, u64, f32)>> {
+    let meta = std::fs::metadata(path)?;
+    let data_bytes = meta.len().saturating_sub(WAV_HEADER_BYTES) & !1;
+    let bytes_per_sec = TARGET_SAMPLE_RATE_HZ as u64 * TARGET_CHANNELS as u64 * 2;
+    let duration_ms = data_bytes * 1000 / bytes_per_sec;
+    if duration_ms < MIN_KEPT_RECORDING_MS {
+        return Ok(None);
+    }
+    let created_at = meta.modified().map(DateTime::<Utc>::from)?;
+    {
+        let mut file = std::fs::OpenOptions::new().write(true).open(path)?;
+        let len = data_bytes.min(u32::MAX as u64) as u32;
+        file.write_all(&build_wav_header(TARGET_SAMPLE_RATE_HZ, TARGET_CHANNELS, len))?;
+        file.flush()?;
+    }
+    let (_, pcm) = read_wav_pcm16(path)?;
+    Ok(Some((created_at, duration_ms, compute_pcm16_rms_dbfs(&pcm))))
 }
 
 #[cfg(test)]
@@ -465,6 +640,7 @@ mod tests {
             api_key_slot: Some(1),
             session_recovered: false,
             word_count: 2,
+            translate_to: None,
         };
         vault.upsert_entry(entry).unwrap();
         let items = vault.list_entries().unwrap();
@@ -496,5 +672,142 @@ mod tests {
         assert_eq!(levels.len(), 24);
         assert!(levels.iter().any(|&v| v > 0.25));
         assert!(levels.iter().all(|&v| (0.0..=1.0).contains(&v)));
+    }
+
+    fn write_recording(vault: &AudioVault, id: &str, ms: usize) -> (String, PathBuf) {
+        let (name, path) = vault.allocate_recording_path(id);
+        let mut w = WavStreamWriter::create(&path).unwrap();
+        w.write_pcm16le(&vec![7u8; ms * 32]).unwrap();
+        w.finalize().unwrap();
+        (name, path)
+    }
+
+    fn entry(id: &str, wav: &str) -> VaultEntry {
+        VaultEntry {
+            id: id.into(),
+            created_at: Utc::now(),
+            wav_filename: wav.into(),
+            duration_ms: 100,
+            rms_dbfs: -20.0,
+            transcript: "hello".into(),
+            detected_language: None,
+            mode: TranscriptionMode::Smart,
+            target_app: None,
+            target_app_icon: None,
+            insertion_status: "Inserted".into(),
+            api_key_slot: Some(1),
+            session_recovered: false,
+            word_count: 1,
+            translate_to: None,
+        }
+    }
+
+    #[test]
+    fn concurrent_saves_keep_every_recording() {
+        let dir = tempdir().unwrap();
+        let vault = AudioVault::new(dir.path().to_path_buf()).unwrap();
+        std::thread::scope(|scope| {
+            for t in 0..8 {
+                let vault = vault.clone();
+                scope.spawn(move || {
+                    for i in 0..10 {
+                        vault.upsert_entry(entry(&format!("{t}-{i}"), "x.wav")).unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(vault.list_entries().unwrap().len(), 80);
+    }
+
+    #[test]
+    fn recordings_left_by_a_crash_are_listed_again_with_full_length() {
+        let dir = tempdir().unwrap();
+        let vault = AudioVault::new(dir.path().to_path_buf()).unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        let (_, path) = write_recording(&vault, &id, 1000);
+        // Simulate a crash: the header still says the file is empty.
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[..44].copy_from_slice(&build_wav_header(TARGET_SAMPLE_RATE_HZ, 1, 0));
+        std::fs::write(&path, bytes).unwrap();
+
+        let tap = uuid::Uuid::new_v4().to_string();
+        let (_, tap_path) = write_recording(&vault, &tap, 50);
+        let foreign = vault.recordings_dir().join("my song.wav");
+        std::fs::write(&foreign, b"not ours").unwrap();
+
+        assert_eq!(vault.recover_orphans().unwrap(), 1);
+        let entries = vault.list_entries().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].id, id);
+        assert_eq!(entries[0].duration_ms, 1000);
+        assert_eq!(read_wav_pcm16(&path).unwrap().1.len(), 32_000);
+        assert!(!tap_path.exists(), "an accidental tap is not worth listing");
+        assert!(foreign.exists(), "files Justsay did not create are left alone");
+        assert_eq!(vault.recover_orphans().unwrap(), 0);
+    }
+
+    #[test]
+    fn damaged_index_is_set_aside_and_rebuilt_from_audio() {
+        let dir = tempdir().unwrap();
+        let vault = AudioVault::new(dir.path().to_path_buf()).unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        write_recording(&vault, &id, 500);
+        std::fs::write(dir.path().join("vault.json"), "{\"entries\": [").unwrap();
+        assert!(vault.list_entries().unwrap().is_empty());
+        assert_eq!(vault.recover_orphans().unwrap(), 1);
+    }
+
+    #[test]
+    fn one_bad_entry_does_not_hide_the_other_transcripts() {
+        let dir = tempdir().unwrap();
+        let vault = AudioVault::new(dir.path().to_path_buf()).unwrap();
+        vault.upsert_entry(entry("good", "good.wav")).unwrap();
+        let index = dir.path().join("vault.json");
+        let raw = std::fs::read_to_string(&index).unwrap();
+        std::fs::write(&index, raw.replacen('[', "[{\"id\":\"half\"},", 1)).unwrap();
+        for _ in 0..2 {
+            let entries = vault.list_entries().unwrap();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].transcript, "hello");
+        }
+        let copies = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter(|f| f.as_ref().unwrap().file_name().to_string_lossy().contains("corrupt"))
+            .count();
+        assert_eq!(copies, 1);
+    }
+
+    #[test]
+    fn custom_folder_receives_new_recordings_and_old_ones_stay_reachable() {
+        let dir = tempdir().unwrap();
+        let vault = AudioVault::new(dir.path().join("vault")).unwrap();
+        let (old_name, old_path) = write_recording(&vault, "old", 300);
+
+        let custom = dir.path().join("picked");
+        vault.set_custom_dir(Some(&custom)).unwrap();
+        let (new_name, new_path) = write_recording(&vault, "new", 300);
+        assert!(new_path.starts_with(&custom));
+        vault.set_custom_dir(Some(&dir.path().join("second"))).unwrap();
+        assert_eq!(vault.wav_path(&old_name), old_path);
+        assert_eq!(vault.wav_path(&new_name), new_path);
+        vault.set_custom_dir(Some(&custom)).unwrap();
+
+        assert!(vault.set_custom_dir(Some(Path::new("relative"))).is_err());
+        assert_eq!(vault.recordings_dir(), custom);
+    }
+
+    #[test]
+    fn pruning_removes_only_expired_recordings() {
+        let dir = tempdir().unwrap();
+        let vault = AudioVault::new(dir.path().to_path_buf()).unwrap();
+        let (old_name, old_path) = write_recording(&vault, "old", 300);
+        let (new_name, new_path) = write_recording(&vault, "new", 300);
+        let mut old = entry("old", &old_name);
+        old.created_at = Utc::now() - Duration::days(31);
+        vault.upsert_entry(old).unwrap();
+        vault.upsert_entry(entry("new", &new_name)).unwrap();
+        assert_eq!(vault.prune_older_than_days(30).unwrap(), 1);
+        assert!(!old_path.exists());
+        assert!(new_path.exists());
     }
 }

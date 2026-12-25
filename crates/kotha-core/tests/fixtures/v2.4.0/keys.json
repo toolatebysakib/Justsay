@@ -1,0 +1,81 @@
+{
+  "strategy": "priority",
+  "roundRobinCursor": 0,
+  "slots": [
+    {
+      "slot": 1,
+      "label": "Main",
+      "key": "AIzaFixtureNotARealKey0000000000000001",
+      "enabled": true,
+      "health": "healthy",
+      "latencyEmaMs": 420,
+      "successCount": 1,
+      "errorCount": 0,
+      "consecutiveFailures": 0,
+      "cooldownUntil": null,
+      "lastUsedAt": "2026-12-01T10:00:00Z",
+      "lastTestedAt": null,
+      "lastError": null
+    },
+    {
+      "slot": 2,
+      "label": "Key #2",
+      "key": "",
+      "enabled": true,
+      "health": "untested",
+      "latencyEmaMs": null,
+      "successCount": 0,
+      "errorCount": 0,
+      "consecutiveFailures": 0,
+      "cooldownUntil": null,
+      "lastUsedAt": null,
+      "lastTestedAt": null,
+      "lastError": null
+    },
+    {
+      "slot": 3,
+      "label": "Key #3",
+      "key": "AQ.FixtureNotARealKey000000000003",
+      "enabled": false,
+      "health": "cooldown",
+      "latencyEmaMs": null,
+      "successCount": 0,
+      "errorCount": 1,
+      "consecutiveFailures": 1,
+      "cooldownUntil": "2026-12-01T10:00:30Z",
+      "lastUsedAt": null,
+      "lastTestedAt": null,
+      "lastError": "quota"
+    },
+    {
+      "slot": 4,
+      "label": "Key #4",
+      "key": "",
+      "enabled": true,
+      "health": "untested",
+      "latencyEmaMs": null,
+      "successCount": 0,
+      "errorCount": 0,
+      "consecutiveFailures": 0,
+      "cooldownUntil": null,
+      "lastUsedAt": null,
+      "lastTestedAt": null,
+      "lastError": null
+    },
+    {
+      "slot": 5,
+      "label": "Key #5",
+      "key": "",
+      "enabled": true,
+      "health": "untested",
+      "latencyEmaMs": null,
+      "successCount": 0,
+      "errorCount": 0,
+      "consecutiveFailures": 0,
+      "cooldownUntil": null,
+      "lastUsedAt": null,
+      "lastTestedAt": null,
+      "lastError": null
+    }
+  ]
+}

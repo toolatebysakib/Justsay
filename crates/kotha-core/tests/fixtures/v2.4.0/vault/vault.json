@@ -1,0 +1,20 @@
+{
+  "entries": [
+    {
+      "id": "3f2b8a52-7c1e-4a55-9d53-0d7a5b0c1e11",
+      "createdAt": "2026-12-01T10:00:00Z",
+      "wavFilename": "3f2b8a52-7c1e-4a55-9d53-0d7a5b0c1e11.wav",
+      "durationMs": 300,
+      "rmsDbfs": -25.208376,
+      "transcript": "আজকে meeting আছে",
+      "detectedLanguage": "bn",
+      "mode": "SMART",
+      "targetApp": "WhatsApp.exe — WhatsApp",
+      "targetAppIcon": null,
+      "insertionStatus": "Inserted",
+      "apiKeySlot": 1,
+      "sessionRecovered": false,
+      "wordCount": 3
+    }
+  ]
+}

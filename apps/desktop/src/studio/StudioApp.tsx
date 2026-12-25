@@ -4,12 +4,14 @@ import {
   AudioWaveform,
   BookOpenText,
   CheckCircle2,
+  Download,
   KeyRound,
   LayoutGrid,
   Monitor,
   Moon,
   Settings2,
   Sun,
+  X,
 } from 'lucide-react';
 import { applyDocumentTheme } from '../lib/format';
 import { createIdleHud, DEFAULT_APP_CONFIG } from '../lib/mockPreview';
@@ -21,7 +23,9 @@ import {
   onHudState,
   onHydrogenUpdated,
   onKeysUpdated,
+  onUpdateInfo,
   onVaultUpdated,
+  openExternalUrl,
   saveConfig,
 } from '../lib/tauri';
 import type {
@@ -33,6 +37,7 @@ import type {
   HydrogenStatusSnapshot,
   MicrophoneDevice,
   StudioTab,
+  UpdateInfo,
   VaultEntry,
 } from '../lib/types';
 import { DictionaryTab } from './tabs/DictionaryTab';
@@ -76,6 +81,8 @@ export function StudioApp() {
   const [, setHydrogenStatus] = useState<HydrogenStatusSnapshot | null>(null);
   const [microphones, setMicrophones] = useState<MicrophoneDevice[]>([]);
   const [avgRttMs, setAvgRttMs] = useState<number | null>(null);
+  const [update, setUpdate] = useState<UpdateInfo | null>(null);
+  const [hiddenVersion, setHiddenVersion] = useState<string | null>(null);
   const [toast, setToast] = useState<ToastState>(null);
   const toastTimerRef = useRef<number | null>(null);
 
@@ -96,6 +103,7 @@ export function StudioApp() {
     setHud(snap.hud);
     setMicrophones(snap.microphones);
     setAvgRttMs(snap.avgRttMs);
+    if (snap.update) setUpdate(snap.update);
     if (snap.hydrogenStatus) {
       setHydrogenStatus(snap.hydrogenStatus);
     }
@@ -167,14 +175,19 @@ export function StudioApp() {
         if (mounted && hs) setHydrogenStatus(hs);
       });
 
+      const uUpdate = await onUpdateInfo((info) => {
+        if (mounted) setUpdate(info);
+      });
+
       if (!mounted) {
+        uUpdate();
         uHud();
         uVault();
         uKeys();
         uConfig();
         uHydrogen();
       } else {
-        unlisteners.push(uHud, uVault, uKeys, uConfig, uHydrogen);
+        unlisteners.push(uUpdate, uHud, uVault, uKeys, uConfig, uHydrogen);
       }
     })();
 
@@ -185,20 +198,25 @@ export function StudioApp() {
     };
   }, [applySnapshot, showToast]);
 
+  // Resolves to false when the app rejected the change; the old setting is shown again then.
   const handleUpdateConfig = useCallback(
     async (next: AppConfig) => {
+      const previous = config;
       setConfig(next);
       try {
         const saved = await saveConfig(next);
         setConfig(saved);
+        return true;
       } catch (err) {
+        setConfig(previous);
         showToast(
-          `Could not save config: ${err instanceof Error ? err.message : String(err)}`,
+          `Setting not saved: ${err instanceof Error ? err.message : String(err)}`,
           'error'
         );
+        return false;
       }
     },
-    [showToast]
+    [config, showToast]
   );
 
   const healthyCount = keyPool.slots.filter(
@@ -220,7 +238,7 @@ export function StudioApp() {
             <div className="brand-meta">
               <div className="brand-title-row">
                 <span className="brand-name">Justsay</span>
-                <span className="brand-version">v2.4</span>
+                <span className="brand-version">v{__APP_VERSION__}</span>
               </div>
               <div className="brand-byline">by Sakib</div>
             </div>
@@ -244,6 +262,7 @@ export function StudioApp() {
                   key={tab.id}
                   type="button"
                   className={`nav-item ${activeTab === tab.id ? 'active' : ''}`}
+                  aria-current={activeTab === tab.id ? 'page' : undefined}
                   onClick={() => setActiveTab(tab.id)}
                 >
                   <span className="nav-item-left">
@@ -269,8 +288,10 @@ export function StudioApp() {
                 key={mode}
                 type="button"
                 className={`theme-btn ${config.theme === mode ? 'active' : ''}`}
+                aria-pressed={config.theme === mode}
                 onClick={() => void handleUpdateConfig({ ...config, theme: mode })}
                 title={`Theme: ${label}`}
+                aria-label={`Theme: ${label}`}
               >
                 <Icon size={12} />
               </button>
@@ -283,10 +304,11 @@ export function StudioApp() {
             onClick={() =>
               void handleUpdateConfig({ ...config, transcriptionMode: nextMode })
             }
-            title={`${isOnline ? 'Online' : 'Offline'} · Click to switch formatting`}
+            title={`${isOnline ? 'Key added' : 'No API key yet'}. Click to switch formatting.`}
+            aria-label={`Formatting: ${config.transcriptionMode === 'SMART' ? 'Tidy up' : 'As spoken'}. Click to switch.`}
           >
             <span className="status-mode-label">
-              {config.transcriptionMode === 'SMART' ? 'Smart' : 'Verbatim'}
+              {config.transcriptionMode === 'SMART' ? 'Tidy up' : 'As spoken'}
             </span>
           </button>
         </div>
@@ -294,6 +316,39 @@ export function StudioApp() {
 
       {/* Main Content */}
       <main className="studio-main">
+        {update?.newer && update.latest !== hiddenVersion && (
+          <div className="studio-container notice-slot">
+            <div className="info-banner" role="status">
+              <div>
+                <div className="info-banner-title">Version {update.latest} is out</div>
+                <div className="info-banner-body">
+                  You have {update.current}. Download the installer and open it. Your settings, keys and
+                  recordings stay.
+                </div>
+              </div>
+              <div className="notice-actions">
+                <button
+                  type="button"
+                  className="btn btn-sm btn-primary"
+                  onClick={() =>
+                    void openExternalUrl(update.page).catch((err) => showToast(String(err), 'error'))
+                  }
+                >
+                  <Download size={13} />
+                  Download page
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-ghost"
+                  aria-label="Hide this notice"
+                  onClick={() => setHiddenVersion(update.latest)}
+                >
+                  <X size={14} />
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
         {activeTab === 'overview' && (
           <OverviewTab
             config={config}
@@ -301,6 +356,7 @@ export function StudioApp() {
             vault={vault}
             hud={hud}
             avgRttMs={avgRttMs}
+            onVaultChange={setVault}
             onUpdateConfig={handleUpdateConfig}
             onToast={showToast}
           />
@@ -334,6 +390,8 @@ export function StudioApp() {
           <SettingsTab
             config={config}
             microphones={microphones}
+            update={update}
+            onUpdateInfo={setUpdate}
             onMicrophonesChange={setMicrophones}
             onUpdateConfig={handleUpdateConfig}
             onToast={showToast}

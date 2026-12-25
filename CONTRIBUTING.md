@@ -8,7 +8,7 @@ Thank you for contributing to **Justsay** (`by Sakib`)! Contributions, bug repor
 - `apps/desktop/` — Tauri 2 + React + TypeScript desktop app (Windows).
   - `src/` — Studio UI & minimal Liquid Glass floating HUD pill overlay.
   - `src-tauri/` — Rust backend, Win32 global hotkeys, direct text injection, audio capture, real app icons, and embedded sound cues.
-- `apps/website/` — Minimal static landing page at `justsay.sakibulhasan.bd`.
+- `apps/website/` — Website at `justsay.sakibulhasan.bd` (Cloudflare Pages). `public/` holds the page; `functions/` finds the newest GitHub release for the download links.
 
 ## Development Setup
 

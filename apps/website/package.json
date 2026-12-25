@@ -1,0 +1,10 @@
+{
+  "name": "justsay-website",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "dev": "wrangler pages dev",
+    "mirror": "node scripts/mirror-release.js"
+  }
+}

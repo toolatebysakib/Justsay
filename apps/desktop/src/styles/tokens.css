@@ -14,7 +14,7 @@
 
   --ink-primary: #141413;
   --ink-secondary: #6B6964;
-  --ink-tertiary: #949088;
+  --ink-tertiary: #6F6B63;
   --ink-on-accent: #FFFFFF;
 
   --accent-vermilion: #E54D2E;
@@ -28,6 +28,10 @@
   --accent-amber-soft: rgba(217, 119, 6, 0.12);
 
   --accent-danger: #DC2626;
+  --accent-danger-strong: #B91C1C;
+  --accent-danger-ink: #B42318;
+  --accent-emerald-ink: #0B6B62;
+  --accent-amber-ink: #8F4A06;
   --accent-danger-soft: rgba(220, 38, 38, 0.1);
 
   --border-hairline: rgba(20, 20, 19, 0.09);
@@ -61,7 +65,7 @@
 
   --ink-primary: #F3F2ED;
   --ink-secondary: #A19E96;
-  --ink-tertiary: #6F6C65;
+  --ink-tertiary: #96928A;
   --ink-on-accent: #FFFFFF;
 
   --accent-vermilion: #FF5A36;
@@ -75,6 +79,10 @@
   --accent-amber-soft: rgba(245, 158, 11, 0.14);
 
   --accent-danger: #F87171;
+  --accent-danger-strong: #B91C1C;
+  --accent-danger-ink: #FCA5A5;
+  --accent-emerald-ink: #34D399;
+  --accent-amber-ink: #FBBF24;
   --accent-danger-soft: rgba(248, 113, 113, 0.14);
 
   --border-hairline: rgba(243, 242, 237, 0.09);
@@ -100,7 +108,7 @@
 
     --ink-primary: #F3F2ED;
     --ink-secondary: #A19E96;
-    --ink-tertiary: #6F6C65;
+    --ink-tertiary: #96928A;
     --ink-on-accent: #FFFFFF;
 
     --accent-vermilion: #FF5A36;
@@ -114,6 +122,10 @@
     --accent-amber-soft: rgba(245, 158, 11, 0.14);
 
     --accent-danger: #F87171;
+    --accent-danger-strong: #B91C1C;
+    --accent-danger-ink: #FCA5A5;
+    --accent-emerald-ink: #34D399;
+    --accent-amber-ink: #FBBF24;
     --accent-danger-soft: rgba(248, 113, 113, 0.14);
 
     --border-hairline: rgba(243, 242, 237, 0.09);

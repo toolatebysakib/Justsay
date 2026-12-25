@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Justsay listens while you dictate and sends the recording to Google to turn it into text.</string>
+  <key>NSAppleEventsUsageDescription</key>
+  <string>Justsay pastes the finished text into the app you are using.</string>
+</dict>
+</plist>

@@ -1,12 +1,13 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Justsay",
-  "version": "2.4.0",
+  "version": "2.5.0",
   "identifier": "bd.sakibulhasan.justsay",
   "build": {
     "beforeDevCommand": "pnpm dev",
     "devUrl": "http://localhost:1420",
     "beforeBuildCommand": "pnpm build",
+    "beforeBundleCommand": "node scripts/portable.mjs",
     "frontendDist": "../dist"
   },
   "app": {
@@ -53,6 +54,10 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ],
+    "macOS": {
+      "signingIdentity": "-",
+      "hardenedRuntime": false
+    },
     "windows": {
       "webviewInstallMode": {
         "type": "downloadBootstrapper"

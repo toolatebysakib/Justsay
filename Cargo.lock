@@ -2187,7 +2187,7 @@ dependencies = [
 
 [[package]]
 name = "kotha-core"
-version = "2.4.0"
+version = "2.5.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -2203,11 +2203,12 @@ dependencies = [
  "tracing",
  "urlencoding",
  "uuid",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
 name = "kotha-desktop"
-version = "2.4.0"
+version = "2.5.0"
 dependencies = [
  "arboard",
  "base64 0.22.1",

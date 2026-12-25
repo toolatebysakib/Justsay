@@ -1,0 +1,561 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>justsay: voice typing for Windows</title>
+    <meta
+      name="description"
+      content="Hold a key, speak Bangla, English or both, and the text appears in the app you are using. Free, open source, and runs on your own Google Gemini API key."
+    />
+    <meta name="theme-color" content="#2563EB" />
+    <link rel="canonical" href="https://justsay.sakibulhasan.bd/" />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="justsay" />
+    <meta property="og:url" content="https://justsay.sakibulhasan.bd/" />
+    <meta property="og:title" content="justsay: voice typing for Windows" />
+    <meta property="og:description" content="Hold a key, speak Bangla, English or both, and the text appears in the app you are using. Free, open source, and runs on your own Google Gemini API key." />
+    <meta property="og:image" content="https://justsay.sakibulhasan.bd/og.png?v=1" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:image:alt" content="justsay: hold Right Alt, speak, release" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="icon" type="image/png" href="./app-icon.png" />
+    <link rel="apple-touch-icon" href="./app-icon.png" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="./styles.css?v=7" />
+  </head>
+  <body>
+    <a class="skip-link" href="#guide">Skip to the setup guide</a>
+    <main>
+      <!-- ========== HERO (BLUE ATMOSPHERIC CANVAS) ========== -->
+      <div class="hero-shell">
+        <section class="hero-canvas">
+          <div class="hero-shapes" aria-hidden="true">
+            <span class="shape s1"></span>
+            <span class="shape s2"></span>
+            <span class="shape s3"></span>
+            <span class="shape s4"></span>
+          </div>
+
+          <header class="hero-nav">
+            <a href="#" class="brand" aria-label="justsay home">
+              <img src="./app-icon.png" alt="justsay icon" class="brand-icon" width="28" height="28" />
+              <span class="brand-word">justsay</span>
+              <span class="brand-sub">by Sakib</span>
+            </a>
+
+            <nav class="nav-links" aria-label="Primary navigation">
+              <a href="#features">Features</a>
+              <a href="#guide">Setup</a>
+              <a href="#privacy">Privacy</a>
+              <a href="#download">Download</a>
+              <a href="#feedback">Feedback</a>
+            </nav>
+
+            <a
+              href="https://github.com/toolatebysakib/Justsay"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="nav-pill-btn"
+            >
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                <path d="M12 .5C5.65.5.5 5.65.5 12a11.5 11.5 0 007.86 10.92c.58.1.79-.25.79-.56v-2.17c-3.2.7-3.87-1.36-3.87-1.36-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.2 1.77 1.2 1.03 1.76 2.7 1.25 3.36.96.1-.75.4-1.25.73-1.54-2.56-.29-5.25-1.28-5.25-5.7 0-1.26.45-2.29 1.19-3.1-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.17 1.18a10.9 10.9 0 015.77 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.59.23 2.76.11 3.05.74.81 1.19 1.84 1.19 3.1 0 4.43-2.7 5.4-5.27 5.69.41.36.78 1.06.78 2.14v3.17c0 .31.21.67.8.56A11.5 11.5 0 0023.5 12C23.5 5.65 18.35.5 12 .5z" />
+              </svg>
+              GitHub
+            </a>
+          </header>
+
+          <div class="hero-copy">
+            <h1 class="hero-title">
+              Speak, and it types<br />
+              in the app you are using
+            </h1>
+
+            <p class="hero-sub">Hold a key, speak Bangla, English or a mix of both, and let go. Free and open source for Windows. You bring your own Google Gemini API key.</p>
+
+            <div class="hero-cta-pill">
+              <a
+                class="cta-primary"
+                href="/download/windows"
+              >
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                  <path d="M3 5.5L10.5 4.4V11.6H3V5.5ZM11.5 4.25L21 3V11.6H11.5V4.25ZM3 12.6H10.5V19.6L3 18.5V12.6ZM11.5 12.6H21V21L11.5 19.75V12.6Z" />
+                </svg>
+                Download for Windows
+              </a>
+              <a
+                class="cta-dark"
+                href="/download/portable"
+              >
+                Portable version
+              </a>
+            </div>
+            <p class="hero-version" data-release="summary">Always the newest version</p>
+          </div>
+
+          <!-- Real Windows App Visual Trio -->
+          <div class="hero-stage">
+            <!-- Left Floating Card: Global Hotkeys & Live Pill -->
+            <div class="stage-card stage-left">
+              <div class="mini-card-head">
+                <span class="mini-icon blue">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+                    <path d="M12 2a3 3 0 00-3 3v7a3 3 0 006 0V5a3 3 0 00-3-3z" />
+                    <path d="M19 10v2a7 7 0 01-14 0v-2" />
+                    <line x1="12" y1="19" x2="12" y2="22" />
+                  </svg>
+                </span>
+                <div>
+                  <div class="mini-title">Shortcuts</div>
+                  <div class="mini-sub">Work in any window</div>
+                </div>
+              </div>
+              <div class="hotkey-row">
+                <span class="hotkey-label">Hold to talk</span>
+                <kbd>Right Alt</kbd>
+              </div>
+              <div class="hotkey-row">
+                <span class="hotkey-label">Hands-free</span>
+                <span class="kbd-pair"><kbd>R Ctrl</kbd>+<kbd>R Alt</kbd></span>
+              </div>
+              <div class="mini-pill-bar">
+                <div class="ui-pill pill-minimal">
+                  <span class="ui-wave"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span>
+                </div>
+                <span class="mini-pill-tag">Listening</span>
+              </div>
+            </div>
+
+            <!-- Center Main Card: Real justsay Studio App Mockup -->
+            <div class="stage-card stage-center" role="img" aria-label="Drawing of the justsay window with example text">
+              <div class="studio-mock">
+                <aside class="studio-side">
+                  <div class="studio-brand">
+                    <img src="./app-icon.png" alt="" width="20" height="20" />
+                    <div>
+                      <div class="sb-name">justsay</div>
+                      <div class="sb-by">by Sakib</div>
+                    </div>
+                  </div>
+                  <div class="sb-nav">
+                    <div class="sb-item active">Overview</div>
+                    <div class="sb-item">Audio Vault</div>
+                    <div class="sb-item">API Key Pool</div>
+                    <div class="sb-item">Dictionary</div>
+                    <div class="sb-item">Settings</div>
+                  </div>
+                  <div class="sb-status">
+                    <span class="status-chip online">
+                      <span class="status-dot"></span>
+                      As spoken
+                    </span>
+                  </div>
+                </aside>
+
+                <div class="studio-main">
+                  <div class="studio-pad">
+                    <div class="pad-head">
+                      <span>Example</span>
+                      <span class="mode-badge">As spoken</span>
+                    </div>
+                    <div class="pad-text">
+                      “কাল সকালের meeting টা বিকেল চারটায় নিয়ে যাও, আর client কে first draft টা পাঠিয়ে দিও।”
+                    </div>
+                    <div class="pad-foot">
+                      <span class="pad-live-wave"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span>
+                      <span class="pad-copy">Copy</span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Right Floating Card: Audio Vault & Sound Cues -->
+            <div class="stage-card stage-right">
+              <div class="mini-card-head">
+                <span class="mini-icon dark">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <path d="M12 3v18M8 7v10M16 7v10M4 10v4M20 10v4" />
+                  </svg>
+                </span>
+                <div>
+                  <div class="mini-title">Audio Vault</div>
+                  <div class="mini-sub">Recordings on your PC</div>
+                </div>
+              </div>
+              <div class="hotkey-row">
+                <span class="hotkey-label">Listen again</span>
+                <span class="mini-pill-tag">Play or copy</span>
+              </div>
+              <div class="hotkey-row">
+                <span class="hotkey-label">Not right?</span>
+                <span class="mini-pill-tag">Transcribe again</span>
+              </div>
+              <div class="hotkey-row">
+                <span class="hotkey-label">Kept for</span>
+                <span class="mini-pill-tag">30 days by default</span>
+              </div>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <!-- ========== WORKS INSIDE EVERY APP ========== -->
+      <section class="apps-strip">
+        <p class="apps-heading">
+          Pastes into the text box you are using, <strong>for example in</strong>
+        </p>
+        <div class="apps-row">
+          <span class="app-chip"><span class="chip-dot wa"></span>WhatsApp</span>
+          <span class="app-chip"><span class="chip-dot ig"></span>Instagram</span>
+          <span class="app-chip"><span class="chip-dot sl"></span>Slack</span>
+          <span class="app-chip"><span class="chip-dot nt"></span>Notion</span>
+          <span class="app-chip"><span class="chip-dot cl"></span>Claude</span>
+          <span class="app-chip"><span class="chip-dot dc"></span>Discord</span>
+          <span class="app-chip"><span class="chip-dot ch"></span>Chrome</span>
+          <span class="app-chip"><span class="chip-dot vs"></span>VS Code</span>
+        </div>
+      </section>
+
+      <!-- ========== INTERACTIVE 3-CARD WORKFLOW SHOWCASE ========== -->
+      <section id="features" class="section">
+        <div class="container center-head">
+          <h2>
+            What it <span class="text-blue">does</span>
+          </h2>
+          <p>How you start it, how your words are written, and what stays on your PC.</p>
+
+          <div class="seg-tabs" role="group" aria-label="Highlight a feature">
+            <button class="seg-tab" data-mode="hotkeys" aria-pressed="false">Hotkeys &amp; Tray</button>
+            <button class="seg-tab active" data-mode="smart" aria-pressed="true">Your words</button>
+            <button class="seg-tab" data-mode="vault" aria-pressed="false">Vault &amp; Dictionary</button>
+          </div>
+        </div>
+
+        <div class="container trio-carousel">
+          <article class="trio-card" data-card="hotkeys">
+            <div class="trio-icon">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor">
+                <path d="M3 5.5L10.5 4.4V11.6H3V5.5ZM11.5 4.25L21 3V11.6H11.5V4.25ZM3 12.6H10.5V19.6L3 18.5V12.6ZM11.5 12.6H21V21L11.5 19.75V12.6Z" />
+              </svg>
+            </div>
+            <h3>Hotkeys &amp; Tray</h3>
+            <p>
+              Hold <code>Right Alt</code> to talk, or press <code>Right Ctrl + Right Alt</code> to go hands-free. Hold <code>Left Alt</code> to speak in one language and get the text in another.
+            </p>
+            <div class="trio-foot">
+              <span>Installer or portable</span>
+              <a href="#download" class="trio-link">Download →</a>
+            </div>
+          </article>
+
+          <article class="trio-card active" data-card="smart">
+            <div class="trio-icon">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z" />
+              </svg>
+            </div>
+            <h3>Your words, checked twice</h3>
+            <p>
+              You see live text while you speak. When you stop, a second Google model reads the whole recording again and writes the final text. It keeps your words <strong>as spoken</strong>. Choose <strong>Tidy up</strong> if you want filler words removed and grammar fixed.
+            </p>
+            <div class="trio-foot">
+              <span>Bangla + English</span>
+              <a href="#pills" class="trio-link">See the pill →</a>
+            </div>
+          </article>
+
+          <article class="trio-card" data-card="vault">
+            <div class="trio-icon">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <rect x="4" y="4" width="16" height="16" rx="3" />
+                <path d="M9 12h6M12 9v6" />
+              </svg>
+            </div>
+            <h3>Vault &amp; Dictionary</h3>
+            <p>
+              If the connection drops, the recording is still on your PC and you can transcribe it again. Teach it names and words, and add short phrases that turn into longer text.
+            </p>
+            <div class="trio-foot">
+              <span>Saved on your PC</span>
+              <a href="#download" class="trio-link">Download →</a>
+            </div>
+          </article>
+        </div>
+      </section>
+
+      <!-- ========== SETUP GUIDE ========== -->
+      <section id="guide" class="section">
+        <div class="container center-head">
+          <h2>Set it up in <span class="text-blue">five steps</span></h2>
+          <p>You need a 64-bit Windows PC, a microphone, an internet connection and a Google account.</p>
+        </div>
+        <div class="container guide-grid">
+          <ol class="guide-steps">
+            <li><strong>Install it.</strong> <a href="/download/windows">Download the installer</a> and open it. Windows may say “unknown publisher”, because the file is not signed. Choose More info, then Run anyway, if you trust it.</li>
+            <li><strong>Get an API key.</strong> Sign in to <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer">Google AI Studio</a> and create a key. Google sets the limits and any charges for it.</li>
+            <li><strong>Add the key.</strong> Open justsay, go to API Key Pool, paste the key and test it. You can add up to five. If one reaches its limit, the next is used.</li>
+            <li><strong>Check the microphone.</strong> In Settings, press Test microphone and say something.</li>
+            <li><strong>Try it.</strong> Click into any text box, hold <kbd>Right Alt</kbd>, speak, and let go.</li>
+          </ol>
+          <div class="guide-card">
+            <h3>Shortcuts</h3>
+            <dl class="keys-list">
+              <div><dt>Talk while held</dt><dd><kbd>Right Alt</kbd></dd></div>
+              <div><dt>Hands-free, on and off</dt><dd><kbd>Right Ctrl</kbd> + <kbd>Right Alt</kbd></dd></div>
+              <div><dt>Translate while held</dt><dd><kbd>Left Alt</kbd></dd></div>
+              <div><dt>Cancel a dictation</dt><dd><kbd>Esc</kbd></dd></div>
+            </dl>
+            <p>You can change the first three in Settings, and choose the language Translate writes in.</p>
+          </div>
+        </div>
+        <div class="container guide-help">
+          <h3>If something does not work</h3>
+          <details>
+            <summary>Left Alt gets in the way in my video editor</summary>
+            <p>Translate uses the left Alt key. Alt+Tab and other Alt shortcuts keep working, but dragging or scrolling with Alt may not. Open Settings and turn Translate off, or give it another key.</p>
+          </details>
+          <details>
+            <summary>The text did not appear</summary>
+            <p>Click into the text box first. If it still does not paste, try Ctrl+V, or copy the text from the Audio Vault. Windows does not let justsay type into apps that run as administrator.</p>
+          </details>
+          <details>
+            <summary>Nothing was transcribed</summary>
+            <p>The pill says why: no sound from the microphone, a key that reached its limit, or no connection. Right-click the tray icon and choose Retry Last Recording. The new text is copied, so you can paste it.</p>
+          </details>
+          <details>
+            <summary>The text has mistakes</summary>
+            <p>In Settings, choose the languages you speak instead of automatic detection. Add names and special words under Dictionary. When your keys reach Google’s daily limit, only the live text is used, and it makes more mistakes.</p>
+          </details>
+        </div>
+      </section>
+
+      <!-- ========== INTERACTIVE LIQUID GLASS PILL & AUDIO VAULT PREVIEW ========== -->
+      <section id="pills" class="section section-soft">
+        <div class="container center-head">
+          <h2>
+            The floating <span class="text-blue">pill</span>
+          </h2>
+          <p>A small piece of glass at the top of your screen. It bends what is behind it, moves with your voice, and tells you if something is wrong. Click it to start or stop.</p>
+        </div>
+
+        <div class="container preview-stack">
+          <div class="showcase-panel">
+            <div class="pill-stage" id="pill-stage">
+              <canvas class="demo-scene" aria-hidden="true"></canvas>
+              <canvas class="demo-glass" aria-hidden="true"></canvas>
+              <span class="demo-drop" aria-hidden="true">
+                <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 8 6 6M4 14l6-6 2-3M2 5h12M7 2h1M22 22l-5-10-5 10M14 18h6" /></svg>
+              </span>
+              <div class="demo-pill" data-state="listening" role="slider" tabindex="0" aria-label="Position of the pill" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50">
+                <span class="demo-bars"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span>
+                <span class="demo-dots"><i></i><i></i><i></i></span>
+                <svg class="demo-check" width="22" height="22" viewBox="0 0 16 16" fill="none"><path d="M3.2 8.6 6.4 11.8 12.8 4.6" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" /></svg>
+                <span class="demo-silent">No sound. Is the mic muted?</span>
+              </div>
+            </div>
+
+            <div data-demo-controls hidden>
+              <div class="pill-picker-row" role="group" aria-label="What the pill shows">
+                <button type="button" class="style-chip" data-demo-state="listening" aria-pressed="true">Listening</button>
+                <button type="button" class="style-chip" data-demo-state="thinking" aria-pressed="false">Writing</button>
+                <button type="button" class="style-chip" data-demo-state="inserted" aria-pressed="false">Pasted</button>
+                <button type="button" class="style-chip" data-demo-state="translate" aria-pressed="false">Translating</button>
+                <button type="button" class="style-chip" data-demo-state="silent" aria-pressed="false">No sound</button>
+              </div>
+              <div class="pill-picker-row" role="group" aria-label="What is behind the pill">
+                <button type="button" class="style-chip" data-demo-scene="Evening landscape" aria-pressed="true">Picture</button>
+                <button type="button" class="style-chip" data-demo-scene="White document" aria-pressed="false">Document</button>
+                <button type="button" class="style-chip" data-demo-scene="Code editor" aria-pressed="false">Code</button>
+                <button type="button" class="style-chip" data-demo-scene="Colour blocks" aria-pressed="false">Colours</button>
+              </div>
+              <p class="demo-note">Drag the pill around. It is drawn here with the same code as in the app.</p>
+            </div>
+          </div>
+
+          <div class="vault-demo">
+            <div class="vault-demo-head">
+              <span class="vault-app-badge">WA</span>
+              <span class="mode-badge">As spoken</span>
+              <span class="vault-time">3.4s</span>
+            </div>
+            <p class="vault-text">
+              Example of a saved dictation. If the text is wrong or the connection dropped, open the Audio Vault and transcribe the recording again.
+            </p>
+            <div class="vault-actions">
+              <span class="icon-pill">Copy</span>
+              <span class="icon-pill">Re-transcribe</span>
+              <span class="icon-pill danger">Delete</span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ========== PRIVACY ========== -->
+      <section id="privacy" class="section">
+        <span id="keys"></span>
+        <div class="container center-head">
+          <h2>Where your <span class="text-blue">voice and keys</span> go</h2>
+          <p>This describes version 2.5.0 and later.</p>
+        </div>
+        <div class="container privacy-grid">
+          <div class="privacy-card">
+            <h3>Sent to Google</h3>
+            <ul>
+              <li>Your voice, while you dictate, and once more when you stop, for the final text.</li>
+              <li>The text of a dictation, when you use Translate.</li>
+              <li>Recent transcripts, only if you turn on Auto-Learn English Words. It is off at first.</li>
+            </ul>
+            <p>All of it goes out under your own key. Google’s <a href="https://ai.google.dev/gemini-api/terms" target="_blank" rel="noopener noreferrer">Gemini API terms</a> decide how it may be used. With a free key, Google may use it to improve its products. Avoid dictating anything you would not send to Google.</p>
+          </div>
+          <div class="privacy-card">
+            <h3>Kept on your PC</h3>
+            <ul>
+              <li>Recordings and transcripts, for 30 days unless you change it in Settings. They are not encrypted, and you can delete them at any time.</li>
+              <li>Your API keys, encrypted for your Windows account.</li>
+              <li>Your dictionary and settings.</li>
+            </ul>
+            <p>To draw the glass, the pill copies the small area behind it. That stays in memory and is never saved or sent.</p>
+          </div>
+          <div class="privacy-card">
+            <h3>Not sent to the developer</h3>
+            <ul>
+              <li>justsay has no account, and there is no justsay server between you and Google.</li>
+              <li>Your recordings, text and keys are not sent to the developer.</li>
+            </ul>
+            <p>The app loads its fonts from Google Fonts and asks GitHub twice a day whether there is a new version. You can turn that check off, and <a href="https://github.com/toolatebysakib/Justsay" target="_blank" rel="noopener noreferrer">read the source code</a>.</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- ========== SPLIT DOWNLOAD & FEEDBACK ========== -->
+      <section id="download" class="section section-soft">
+        <div class="container split-grid">
+          <div class="split-left">
+            <h2>
+              Download <span class="text-blue">justsay</span>
+            </h2>
+            <p class="split-sub">
+              Free and open source. These links always give you the newest version.
+              <span class="ver-tag" data-release="summary">Newest version</span>
+            </p>
+
+            <div class="dl-list">
+              <a class="dl-row" href="/download/windows">
+                <div>
+                  <div class="dl-row-title">Windows installer</div>
+                  <div class="dl-row-sub">For 64-bit Windows. <span class="dl-size" data-size="windows"></span></div>
+                </div>
+                <span class="dl-row-btn primary">Download</span>
+              </a>
+              <a class="dl-row" href="/download/portable">
+                <div>
+                  <div class="dl-row-title">Windows portable</div>
+                  <div class="dl-row-sub">One file, no installation. <span class="dl-size" data-size="portable"></span></div>
+                </div>
+                <span class="dl-row-btn">Download</span>
+              </a>
+              <a class="dl-row" href="/download/mac" data-needs-file="mac" hidden>
+                <div>
+                  <div class="dl-row-title">Mac (Apple chip)</div>
+                  <div class="dl-row-sub">Not tried on a real Mac yet. <span class="dl-size" data-size="mac"></span></div>
+                </div>
+                <span class="dl-row-btn">Download</span>
+              </a>
+              <a class="dl-row" href="/download/linux" data-needs-file="linux" hidden>
+                <div>
+                  <div class="dl-row-title">Linux</div>
+                  <div class="dl-row-sub">Not tried on a real PC yet. <span class="dl-size" data-size="linux"></span></div>
+                </div>
+                <span class="dl-row-btn">Download</span>
+              </a>
+              <a class="dl-row" href="https://github.com/toolatebysakib/Justsay/releases" target="_blank" rel="noopener noreferrer">
+                <div>
+                  <div class="dl-row-title">All versions and source code</div>
+                  <div class="dl-row-sub">On GitHub, MIT License</div>
+                </div>
+                <span class="dl-row-btn">Open</span>
+              </a>
+            </div>
+            <p class="dl-note">The files are not signed. Windows may show “unknown publisher” and ask before it opens them. Download only from here or from GitHub.</p>
+          </div>
+
+          <!-- Feedback / Complaints / Bug Report Card -->
+          <div id="feedback" class="split-right">
+            <form id="feedback-form" class="fb-card">
+              <div class="fb-head">
+                <img src="./app-icon.png" alt="" width="24" height="24" />
+                <div>
+                  <h3>Feedback and bug reports</h3>
+                  <p>This opens a draft on GitHub, where you post it yourself. Posts there are public and need a GitHub account.</p>
+                </div>
+              </div>
+
+              <div class="fb-grid">
+                <label class="fb-field">
+                  <span>Type</span>
+                  <select id="fb-type" name="type">
+                    <option value="Bug Report">Bug Report</option>
+                    <option value="Complaint">Complaint / UX Issue</option>
+                    <option value="Feature Request">Feature Request</option>
+                    <option value="Question">Question</option>
+                  </select>
+                </label>
+
+                <label class="fb-field">
+                  <span>Area</span>
+                  <select id="fb-platform" name="platform">
+                    <option value="Floating pill">Floating pill</option>
+                    <option value="Dictation / Hotkeys">Dictation / Hotkeys</option>
+                    <option value="Audio Vault">Audio Vault</option>
+                    <option value="Other">Other</option>
+                  </select>
+                </label>
+              </div>
+
+              <label class="fb-field">
+                <span>Summary</span>
+                <input id="fb-title" type="text" placeholder="Short title for your report" required />
+              </label>
+
+              <label class="fb-field">
+                <span>Details</span>
+                <textarea id="fb-details" rows="4" placeholder="Describe what happened or what you'd like changed..." required></textarea>
+              </label>
+
+              <div class="fb-actions">
+                <button type="submit" class="fb-submit">Continue on GitHub</button>
+                <a id="fb-email-btn" class="fb-email" href="mailto:realsakibulhasan@gmail.com?subject=justsay%20Feedback">Email Sakib</a>
+              </div>
+            </form>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="site-footer">
+      <div class="container footer-inner">
+        <div class="footer-brand">
+          <img src="./app-icon.png" alt="" width="20" height="20" />
+          <strong>justsay</strong>
+          <span>· Built by <strong>Sakibul Hasan Sakib</strong></span>
+        </div>
+        <div class="footer-links">
+          <a href="mailto:realsakibulhasan@gmail.com">realsakibulhasan@gmail.com</a>
+          <a href="https://developer.sakibulhasan.bd" target="_blank" rel="noopener noreferrer">Website</a>
+          <a href="https://www.linkedin.com/in/sakibulhasanbd" target="_blank" rel="noopener noreferrer">LinkedIn</a>
+          <a href="https://github.com/toolatebysakib/Justsay" target="_blank" rel="noopener noreferrer">GitHub</a>
+        </div>
+      </div>
+    </footer>
+
+    <script src="./app.js?v=7"></script>
+    <script src="./pill-demo.js?v=1" defer></script>
+  </body>
+</html>

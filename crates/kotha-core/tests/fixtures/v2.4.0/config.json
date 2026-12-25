@@ -1,0 +1,128 @@
+{
+  "schemaVersion": 6,
+  "pushToTalkShortcut": "F8",
+  "toggleShortcut": "Right Ctrl+Right Alt",
+  "microphoneDevice": null,
+  "transcriptionMode": "SMART",
+  "vadMode": "auto",
+  "languageCodes": [],
+  "customVocabulary": [
+    "Justsay",
+    "Gemini",
+    "WhatsApp",
+    "Instagram",
+    "Claude",
+    "সাকিব"
+  ],
+  "snippets": [
+    {
+      "trigger": "my email",
+      "replacement": ""
+    },
+    {
+      "trigger": "my site",
+      "replacement": "https://sakibulhasan.bd"
+    }
+  ],
+  "pasteProfiles": [
+    {
+      "id": "whatsapp",
+      "appName": "WhatsApp",
+      "matchPatterns": [
+        "whatsapp"
+      ],
+      "strategy": "clipboard_paste",
+      "prePasteDelayMs": 60,
+      "restoreDelayMs": 580,
+      "useShiftPaste": false,
+      "shiftEnterNewlines": true
+    },
+    {
+      "id": "instagram",
+      "appName": "Instagram",
+      "matchPatterns": [
+        "instagram"
+      ],
+      "strategy": "clipboard_paste",
+      "prePasteDelayMs": 45,
+      "restoreDelayMs": 460,
+      "useShiftPaste": false,
+      "shiftEnterNewlines": true
+    },
+    {
+      "id": "claude",
+      "appName": "Claude Desktop / Web",
+      "matchPatterns": [
+        "claude",
+        "anthropic"
+      ],
+      "strategy": "clipboard_paste",
+      "prePasteDelayMs": 40,
+      "restoreDelayMs": 420,
+      "useShiftPaste": false,
+      "shiftEnterNewlines": true
+    },
+    {
+      "id": "terminals",
+      "appName": "Terminals (Windows Terminal / iTerm / GNOME)",
+      "matchPatterns": [
+        "windowsterminal",
+        "wt.exe",
+        "cmd.exe",
+        "powershell",
+        "pwsh",
+        "alacritty",
+        "kitty",
+        "wezterm",
+        "gnome-terminal",
+        "konsole",
+        "iterm",
+        "terminal"
+      ],
+      "strategy": "clipboard_paste",
+      "prePasteDelayMs": 40,
+      "restoreDelayMs": 420,
+      "useShiftPaste": true,
+      "shiftEnterNewlines": false
+    },
+    {
+      "id": "vscode",
+      "appName": "VS Code / Editors",
+      "matchPatterns": [
+        "code.exe",
+        "code",
+        "cursor",
+        "zed"
+      ],
+      "strategy": "clipboard_paste",
+      "prePasteDelayMs": 35,
+      "restoreDelayMs": 380,
+      "useShiftPaste": false,
+      "shiftEnterNewlines": false
+    }
+  ],
+  "defaultPasteStrategy": "auto_detect",
+  "restoreClipboard": true,
+  "launchAtStartup": true,
+  "showTrayNotifications": false,
+  "pillPosition": "top_center",
+  "hudStyle": "liquid_minimal",
+  "pillSize": "compact",
+  "showInterimCaption": false,
+  "keepIdlePillDocked": true,
+  "soundEffectsEnabled": true,
+  "liveTypingMode": "off",
+  "audioVaultRetentionDays": 0,
+  "theme": "system",
+  "banglaPhoneticEnabled": true,
+  "hydrogenVocab": {
+    "enabled": false,
+    "intervalMinutes": 12,
+    "maxRequestsPerKeyPerDay": 20,
+    "maxVocabularySize": 1000
+  },
+  "vaultDir": null,
+  "translateShortcut": "Left Alt",
+  "translateTargetLanguage": "English",
+  "hasSeenOnboarding": true
+}
