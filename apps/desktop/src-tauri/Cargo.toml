@@ -1,6 +1,6 @@
 [package]
 name = "kotha-desktop"
-version = "2.4.0"
+version = "2.5.0"
 edition = "2021"
 license = "MIT"
 description = "Justsay (by Sakib) — Open-source real-time multilingual voice dictation powered by Gemini Transcribe Live 1"
