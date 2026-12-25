@@ -8,6 +8,9 @@ use std::time::Duration;
 use crate::error::{KothaError, Result};
 
 pub const LATEST_RELEASE_API: &str = "https://api.github.com/repos/toolatebysakib/Justsay/releases/latest";
+/// Redirects to the page of the newest release. Unlike the API it has no small hourly limit, which
+/// other programs on the same network may have used up.
+const LATEST_RELEASE_PAGE: &str = "https://github.com/toolatebysakib/Justsay/releases/latest";
 pub const DOWNLOAD_PAGE: &str = "https://justsay.sakibulhasan.bd/#download";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,17 +54,19 @@ fn read_release(release: &Value, current: &str) -> UpdateInfo {
 
 /// Asks GitHub for the newest release. Sends nothing about the user or the PC.
 pub async fn check_for_update(current: &str) -> Result<UpdateInfo> {
-    check_at(LATEST_RELEASE_API, current).await
+    check_at(LATEST_RELEASE_API, LATEST_RELEASE_PAGE, current).await
 }
 
-async fn check_at(url: &str, current: &str) -> Result<UpdateInfo> {
+async fn check_at(url: &str, page: &str, current: &str) -> Result<UpdateInfo> {
     let http = |e: reqwest::Error| KothaError::Http(e.without_url().to_string());
-    let response = reqwest::Client::builder()
+    let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(12))
         // GitHub refuses requests without a user agent.
         .user_agent("Justsay-update-check")
+        .redirect(reqwest::redirect::Policy::none())
         .build()
-        .map_err(http)?
+        .map_err(http)?;
+    let response = client
         .get(url)
         .header("accept", "application/vnd.github+json")
         .send()
@@ -71,6 +76,14 @@ async fn check_at(url: &str, current: &str) -> Result<UpdateInfo> {
         // No release has been published.
         404 => Ok(read_release(&Value::Null, current)),
         200 => Ok(read_release(&response.json::<Value>().await.map_err(http)?, current)),
+        code @ (403 | 429) => {
+            let answer = client.get(page).send().await.map_err(http)?;
+            let location = answer.headers().get("location").and_then(|v| v.to_str().ok());
+            match location.and_then(|to| to.split_once("/releases/tag/")) {
+                Some((_, tag)) => Ok(read_release(&serde_json::json!({ "tag_name": tag }), current)),
+                None => Err(KothaError::Http(format!("GitHub answered with code {code}"))),
+            }
+        }
         code => Err(KothaError::Http(format!("GitHub answered with code {code}"))),
     }
 }
@@ -108,12 +121,12 @@ mod tests {
         })
         .await;
         let url = |path: &str| format!("http://127.0.0.1:{port}{path}");
-        let info = check_at(&url("/latest"), "2.5.0").await.unwrap();
+        let info = check_at(&url("/latest"), &url("/page"), "2.5.0").await.unwrap();
         assert_eq!(info.latest.as_deref(), Some("9.1.0"));
         assert_eq!(info.published_at.as_deref(), Some("2027-01-02T03:04:05Z"));
         assert!(info.newer);
-        assert!(!check_at(&url("/none"), "2.5.0").await.unwrap().newer);
-        assert!(check_at(&url("/busy"), "2.5.0").await.is_err());
+        assert!(!check_at(&url("/none"), &url("/page"), "2.5.0").await.unwrap().newer);
+        assert!(check_at(&url("/busy"), &url("/page"), "2.5.0").await.is_err());
         assert!(seen.lock().unwrap()[0].head.to_lowercase().contains("user-agent: justsay-update-check"));
     }
 }
